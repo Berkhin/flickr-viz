@@ -37,9 +37,17 @@ python_version = "3.12"
 strict = true
 warn_unreachable = true
 files = ["backend", "scripts"]
+# The backend is imported as the top-level `app` package (uvicorn app.main:app
+# --app-dir backend); this is what lets mypy resolve those imports too.
+mypy_path = ["backend"]
 
 # lancedb and datasets ship no py.typed marker. sentence-transformers,
 # transformers, numpy and Pillow do, so they stay fully checked.
 [[tool.mypy.overrides]]
 module = ["lancedb.*", "datasets.*"]
 ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+# Same import root as uvicorn's --app-dir: tests import `app.*`, not `backend.app.*`.
+pythonpath = ["backend"]
+testpaths = ["backend/tests"]

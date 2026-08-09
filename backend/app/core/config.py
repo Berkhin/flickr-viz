@@ -1,0 +1,90 @@
+"""Environment-driven application settings.
+
+Every path, port, model id and tunable the API needs is declared here so no
+other module hardcodes one (CLAUDE.md §5.1). Values are read from the process
+environment or the repository-root ``.env`` file, each prefixed ``FLICKR8K_``.
+"""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from pathlib import Path
+from typing import Final, Literal
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+#: Repository root, derived from this file's location:
+#: ``backend/app/core/config.py`` → core → app → backend → root.
+_REPO_ROOT: Final = Path(__file__).resolve().parents[3]
+
+
+class Settings(BaseSettings):
+    """Runtime configuration for the Flickr8k explorer API.
+
+    Attributes:
+        data_dir: Root of the local data directory produced by
+            ``scripts/ingest.py``. Everything else under ``data/`` is derived
+            from it, so relocating the corpus is a single override.
+        lancedb_table_name: Table written by the ingestion script.
+        clip_model_id: Bi-encoder used for *text* queries. It must be the same
+            checkpoint the images were embedded with — a mismatch silently
+            yields a shared space that isn't shared, and search degrades to
+            noise rather than failing loudly.
+        torch_device: Pinned to ``"cpu"`` as a ``Literal`` rather than left a
+            free string: CLAUDE.md §2 forbids CUDA/MPS, and torch 2.2.2 (the
+            last macOS x86_64 wheel) has no usable accelerator here anyway.
+            Typing it this way makes a misconfigured ``.env`` a startup
+            validation error instead of a runtime crash.
+        torch_num_threads: Cap on torch's intra-op CPU threads. ``None`` lets
+            torch choose. Worth lowering if the API shares the machine with
+            the dev server.
+        cors_allow_origins: Browser origins permitted to call the API.
+            Defaults to Vite's dev server on both loopback spellings.
+        images_url_prefix: Mount point for the static image files.
+        api_prefix: Common prefix for all JSON endpoints.
+        log_level: Root log level name.
+    """
+
+    model_config = SettingsConfigDict(
+        env_prefix="FLICKR8K_",
+        env_file=_REPO_ROOT / ".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        frozen=True,
+    )
+
+    data_dir: Path = _REPO_ROOT / "data"
+    lancedb_table_name: str = "images"
+
+    clip_model_id: str = "clip-ViT-B-32"
+    torch_device: Literal["cpu"] = "cpu"
+    torch_num_threads: int | None = None
+
+    cors_allow_origins: tuple[str, ...] = (
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    )
+
+    images_url_prefix: str = "/images"
+    api_prefix: str = "/api"
+    log_level: str = "INFO"
+
+    @property
+    def images_dir(self) -> Path:
+        """Directory of original JPEGs, served statically."""
+        return self.data_dir / "images"
+
+    @property
+    def lancedb_dir(self) -> Path:
+        """Directory backing the embedded LanceDB database."""
+        return self.data_dir / "lancedb"
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return the process-wide settings singleton.
+
+    Cached so that ``.env`` is parsed once and every ``Depends(get_settings)``
+    resolves to the same immutable object.
+    """
+    return Settings()

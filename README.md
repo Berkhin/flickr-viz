@@ -210,6 +210,7 @@ flickr-viz/
 ## Documentation
 
 - [`CLAUDE.md`](./CLAUDE.md) — project rules, architecture contract, and coding standards
+- [`docs/api.md`](./docs/api.md) — backend endpoint contract and serving-layer decisions
 - [`docs/`](./docs/) — design notes and architectural decisions
 
 ---
