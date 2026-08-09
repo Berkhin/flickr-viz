@@ -308,6 +308,11 @@ was driven in headless Chrome.
   request can grow a query-image field) but not implemented.
 - **Caption-level statistics** — length distributions, vocabulary, token frequencies — are
   not implemented. Statistics today are corpus counts and the per-split breakdown.
+- **No filtering.** `split` is stored, returned and shown on every card, but neither the
+  gallery nor search can be narrowed to one split.
+- **No URL state**, and browse navigation is "Load more" only — no offset jump and no
+  virtualisation. A query or an image is therefore not bookmarkable or shareable, and
+  reaching the tail of the corpus takes many clicks.
 - **Responsive layout below `sm`** is unverified; the app has been viewed at desktop widths.
 
 ---

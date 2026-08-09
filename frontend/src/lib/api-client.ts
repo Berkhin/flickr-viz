@@ -17,18 +17,29 @@ export const API_BASE_URL: string = import.meta.env.VITE_API_BASE_URL ?? 'http:/
 /** Mirrors `Settings.api_prefix` in backend/app/core/config.py. */
 const API_PREFIX = '/api'
 
-/** Backend cap from `MAX_SEARCH_LIMIT`; requesting more is a 422. */
-export const MAX_SEARCH_LIMIT = 100
+/**
+ * Mirrors `MAX_QUERY_LENGTH` in backend/app/models/schemas.py.
+ *
+ * Every bound the backend enforces is mirrored in this module and nowhere else,
+ * so drift between the two contracts is a one-file grep.
+ */
+export const MAX_QUERY_LENGTH = 500
 
-/** Backend cap from `MAX_PAGE_SIZE`. */
-export const MAX_PAGE_SIZE = 200
+/**
+ * Status carried by an {@link ApiError} that never reached the server.
+ *
+ * `fetch` rejects rather than resolving when the connection is refused, so
+ * there is no real status to report; `0` matches `XMLHttpRequest`'s convention
+ * for the same condition and keeps callers on one error type.
+ */
+export const NETWORK_ERROR_STATUS = 0
 
-/** A non-2xx response, carrying the status so callers can branch on 404. */
+/** A failed request, carrying the status so callers can branch on 404. */
 export class ApiError extends Error {
   readonly status: number
 
-  constructor(status: number, message: string) {
-    super(message)
+  constructor(status: number, message: string, options?: ErrorOptions) {
+    super(message, options)
     this.name = 'ApiError'
     this.status = status
   }
@@ -65,16 +76,40 @@ function extractDetail(body: unknown, fallback: string): string {
 }
 
 /**
+ * Perform the fetch, translating a transport failure into an {@link ApiError}.
+ *
+ * A refused connection is this app's most likely failure — the backend is a
+ * separate process the user starts by hand — and `fetch` reports it as a bare
+ * `TypeError: Failed to fetch`, which names neither the cause nor the fix.
+ * An abort is re-thrown untouched: TanStack Query cancels superseded queries
+ * that way and must keep seeing its own rejection.
+ */
+async function send(url: string, init?: RequestInit): Promise<Response> {
+  try {
+    return await fetch(url, init)
+  } catch (cause) {
+    if (cause instanceof DOMException && cause.name === 'AbortError') throw cause
+    throw new ApiError(
+      NETWORK_ERROR_STATUS,
+      `Could not reach the API at ${API_BASE_URL}. Start it with ` +
+        '`uvicorn app.main:app --app-dir backend`.',
+      { cause },
+    )
+  }
+}
+
+/**
  * Issue a request and decode its JSON body.
  *
  * @param path Path below the API prefix, e.g. `/dataset/stats`.
  * @param init Extra fetch options; `signal` is supplied by TanStack Query so
  *   an abandoned query (a superseded search, an unmounted dialog) cancels the
  *   in-flight request rather than resolving into a discarded cache entry.
- * @throws ApiError When the response status is not 2xx.
+ * @throws ApiError When the response status is not 2xx, or the server could
+ *   not be reached at all.
  */
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`${API_BASE_URL}${API_PREFIX}${path}`, init)
+  const response = await send(`${API_BASE_URL}${API_PREFIX}${path}`, init)
 
   if (!response.ok) {
     // A body is not guaranteed on every error path, so parsing is best-effort.

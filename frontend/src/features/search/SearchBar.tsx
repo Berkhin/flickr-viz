@@ -4,9 +4,9 @@ import { Loader2, Search, X } from 'lucide-react'
 
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-
-/** Backend `MAX_QUERY_LENGTH`; enforced here so an over-long query never 422s. */
-const MAX_QUERY_LENGTH = 500
+// Enforced here so an over-long query never 422s; the bound itself is mirrored
+// from the backend in one place.
+import { MAX_QUERY_LENGTH } from '@/lib/api-client'
 
 type SearchBarProps = {
   /** Query currently driving the results, `''` when browsing. */

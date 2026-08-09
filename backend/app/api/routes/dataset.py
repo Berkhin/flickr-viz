@@ -73,13 +73,14 @@ async def get_image(
 
     Raises:
         HTTPException: 404 when the id is not in the index. This is the only
-            layer that speaks HTTP; the service raises a domain error.
+            layer that speaks HTTP; the service raises a domain error, and its
+            own message is reused rather than composed a second time here.
     """
     try:
         detail = await service.get_image(image_id)
     except ImageNotFoundError as error:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"No image with id {error.image_id!r}",
+            detail=str(error),
         ) from error
     return ImageDetailResponse.from_domain(detail, settings.images_url_prefix)

@@ -6,8 +6,13 @@ import { Skeleton } from '@/components/ui/skeleton'
 
 import { useDatasetStats } from '@/features/stats/useDatasetStats'
 
+type StatItemProps = {
+  label: string
+  value: number
+}
+
 /** One labelled count in the footer. */
-function StatItem({ label, value }: { label: string; value: number }): JSX.Element {
+function StatItem({ label, value }: StatItemProps): JSX.Element {
   return (
     <div className="flex items-baseline gap-2">
       <span className="text-xs tracking-wide text-muted-foreground uppercase">{label}</span>

@@ -12,6 +12,7 @@ literals buried in ``Field`` calls, so the limits are greppable and stated once.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Annotated, Final
 from urllib.parse import quote
 
@@ -52,10 +53,21 @@ def _build_image_url(file_name: str, images_url_prefix: str) -> str:
     return f"{images_url_prefix.rstrip('/')}/{quote(file_name)}"
 
 
-class ImageSummaryResponse(BaseModel):
-    """An image as it appears in a grid or list view."""
+class _ApiModel(BaseModel):
+    """Base for every DTO on the wire.
+
+    ``frozen=True`` is declared once here rather than on each model: a DTO is
+    built, serialized and discarded, so nothing has a reason to mutate one.
+    Pydantic v2 merges ``model_config`` into subclasses — verified against the
+    installed pydantic 2.13.4 — so a subclass adding its own key (see
+    :class:`SearchRequest`) keeps this one.
+    """
 
     model_config = ConfigDict(frozen=True)
+
+
+class ImageSummaryResponse(_ApiModel):
+    """An image as it appears in a grid or list view."""
 
     id: str = Field(description="Flickr photo id.")
     file_name: str = Field(description="Basename of the JPEG on disk.")
@@ -73,10 +85,8 @@ class ImageSummaryResponse(BaseModel):
         )
 
 
-class ImageDetailResponse(BaseModel):
+class ImageDetailResponse(_ApiModel):
     """A single image with all of its reference captions."""
-
-    model_config = ConfigDict(frozen=True)
 
     id: str = Field(description="Flickr photo id.")
     file_name: str = Field(description="Basename of the JPEG on disk.")
@@ -98,10 +108,8 @@ class ImageDetailResponse(BaseModel):
         )
 
 
-class ImagePageResponse(BaseModel):
+class ImagePageResponse(_ApiModel):
     """One page of image summaries, with the totals a paginator needs."""
-
-    model_config = ConfigDict(frozen=True)
 
     items: list[ImageSummaryResponse]
     total: int = Field(description="Images in the whole corpus, not just this page.")
@@ -123,10 +131,8 @@ class ImagePageResponse(BaseModel):
         )
 
 
-class DatasetStatsResponse(BaseModel):
+class DatasetStatsResponse(_ApiModel):
     """Corpus-level counts for the researcher dashboard."""
-
-    model_config = ConfigDict(frozen=True)
 
     total_images: int = Field(description="Total rows in the index.")
     images_by_split: dict[str, int] = Field(
@@ -139,10 +145,12 @@ class DatasetStatsResponse(BaseModel):
         return cls(total_images=stats.total_images, images_by_split=stats.images_by_split)
 
 
-class SearchRequest(BaseModel):
+class SearchRequest(_ApiModel):
     """A natural-language query against the CLIP index."""
 
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    #: Merged onto the base's ``frozen=True``. Unknown fields are rejected so a
+    #: client that misspells ``limit`` gets a 422 rather than a silent default.
+    model_config = ConfigDict(extra="forbid")
 
     query: Annotated[
         str,
@@ -156,10 +164,8 @@ class SearchRequest(BaseModel):
     )
 
 
-class SearchResultResponse(BaseModel):
+class SearchResultResponse(_ApiModel):
     """One ranked hit: the matched image plus its similarity to the query."""
-
-    model_config = ConfigDict(frozen=True)
 
     image: ImageDetailResponse
     score: float = Field(
@@ -175,19 +181,41 @@ class SearchResultResponse(BaseModel):
         )
 
 
-class SearchResponse(BaseModel):
+class SearchResponse(_ApiModel):
     """The full ranked result set for one query."""
-
-    model_config = ConfigDict(frozen=True)
 
     query: str = Field(description="The query as it was interpreted, after trimming.")
     count: int = Field(description="Number of results returned.")
     results: list[SearchResultResponse]
 
+    @classmethod
+    def from_domain(
+        cls,
+        query: str,
+        hits: Sequence[SearchHit],
+        images_url_prefix: str,
+    ) -> SearchResponse:
+        """Map a ranked hit list onto its wire representation.
 
-class ErrorResponse(BaseModel):
+        Present so the search route maps its result with a single call, like
+        every dataset route does, rather than assembling the payload itself.
+
+        Args:
+            query: The query as the schema interpreted it, after trimming.
+            hits: Hits in the order the service ranked them.
+            images_url_prefix: Mount point of the static files app.
+
+        Returns:
+            The serialisable result set, with ``count`` derived from ``hits``.
+        """
+        return cls(
+            query=query,
+            count=len(hits),
+            results=[SearchResultResponse.from_domain(hit, images_url_prefix) for hit in hits],
+        )
+
+
+class ErrorResponse(_ApiModel):
     """Body returned with a 4xx status, declared so it appears in the schema."""
-
-    model_config = ConfigDict(frozen=True)
 
     detail: str = Field(description="Human-readable explanation of the failure.")

@@ -14,6 +14,12 @@ import type { GalleryItem } from '@/features/gallery/gallery-item'
 import { useImageDetail } from '@/features/inspector/useImageDetail'
 import { resolveImageUrl } from '@/lib/api-client'
 
+/** Image beside captions, shared so the skeleton and the loaded state align. */
+const INSPECTOR_LAYOUT = 'grid gap-6 md:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]'
+
+/** Placeholder caption rows; Flickr8k supplies five references per image. */
+const SKELETON_CAPTION_COUNT = 5
+
 type ImageInspectorDialogProps = {
   /** The selected grid item, or `null` when the inspector is closed. */
   item: GalleryItem | null
@@ -46,10 +52,10 @@ export function ImageInspectorDialog({ item, onClose }: ImageInspectorDialogProp
         {status === 'error' && <ErrorNotice title="Could not load this image" error={error} />}
 
         {status === 'pending' && (
-          <div className="grid gap-6 md:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
+          <div className={INSPECTOR_LAYOUT}>
             <Skeleton className="aspect-4/3 w-full rounded-lg" />
             <div className="space-y-3">
-              {Array.from({ length: 5 }, (_, index) => (
+              {Array.from({ length: SKELETON_CAPTION_COUNT }, (_, index) => (
                 <Skeleton key={index} className="h-12 w-full rounded-md" />
               ))}
             </div>
@@ -57,7 +63,7 @@ export function ImageInspectorDialog({ item, onClose }: ImageInspectorDialogProp
         )}
 
         {status === 'success' && (
-          <div className="grid gap-6 md:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
+          <div className={INSPECTOR_LAYOUT}>
             <img
               src={resolveImageUrl(data.image_url)}
               alt={data.captions[0] ?? `Flickr8k image ${data.id}`}
