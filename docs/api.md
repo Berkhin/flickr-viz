@@ -99,5 +99,15 @@ unknown id, `422` on a malformed id, static image delivery, path-traversal rejec
 preflight (allowed and refused origins), search-payload bounds, and two semantic queries
 returning sensible cross-modal rankings. `ruff check` and `mypy --strict` both pass.
 
-**Not yet covered:** there is no automated pytest suite for the API — the verification above
-was manual. `backend/tests/{unit,integration}/` remain empty.
+Since then the manual pass has been backed by an automated one: `backend/tests/test_api.py`
+(30 cases, ~0.5 s) drives the same contract through `TestClient`, with only `lancedb.connect`
+and the `SentenceTransformer` constructor stubbed — the lifespan, dependency wiring,
+services, repository row mapping and Pydantic serialization all run for real. Fixtures and
+the in-memory LanceDB double live in `backend/tests/conftest.py`.
+
+**Not yet covered:** the repository is tested only against that hand-written double, so no
+automated check would notice if lancedb's real query-builder semantics drifted from what it
+models (vector dimensionality, filter parsing and scan ordering are all approximated).
+Path-traversal rejection and CORS preflight remain manually verified — both are handled by
+middleware and static-file mounting that `TestClient` does not exercise the same way.
+`backend/tests/{unit,integration}/` remain empty.
