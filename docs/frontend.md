@@ -39,8 +39,9 @@ src/
 └── types/                   # wire-format mirrors of the Pydantic DTOs
 ```
 
-Every feature slice owns its own hooks; `src/hooks/` and `src/pages/` from the original
-scaffold are consequently unused. Components render, hooks fetch (CLAUDE.md §4.3).
+Every feature slice owns its own hooks, so the scaffold's `src/hooks/` and `src/pages/`
+never acquired a file and have been removed (CLAUDE.md §7: no speculative structure).
+Components render, hooks fetch (CLAUDE.md §4.3).
 
 ## Decisions
 

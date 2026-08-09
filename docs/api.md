@@ -109,5 +109,6 @@ the in-memory LanceDB double live in `backend/tests/conftest.py`.
 automated check would notice if lancedb's real query-builder semantics drifted from what it
 models (vector dimensionality, filter parsing and scan ordering are all approximated).
 Path-traversal rejection and CORS preflight remain manually verified — both are handled by
-middleware and static-file mounting that `TestClient` does not exercise the same way.
-`backend/tests/{unit,integration}/` remain empty.
+middleware and static-file mounting that `TestClient` does not exercise the same way. There
+is no suite below the API boundary; the empty `backend/tests/{unit,integration}/` scaffold
+directories have been removed rather than left standing in for one.

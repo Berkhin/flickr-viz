@@ -4,21 +4,19 @@ import { AlertCircle } from 'lucide-react'
 
 import { cn } from '@/lib/utils'
 
+type ErrorNoticeProps = {
+  title: string
+  error: Error
+  className?: string
+}
+
 /**
  * Failure notice.
  *
  * `role="alert"` so a fetch that fails after the page has settled is announced
  * rather than appearing silently.
  */
-export function ErrorNotice({
-  title,
-  error,
-  className,
-}: {
-  title: string
-  error: Error
-  className?: string
-}): JSX.Element {
+export function ErrorNotice({ title, error, className }: ErrorNoticeProps): JSX.Element {
   return (
     <div
       role="alert"
@@ -36,16 +34,14 @@ export function ErrorNotice({
   )
 }
 
-/** Neutral placeholder for a query that succeeded with nothing to show. */
-export function EmptyState({
-  icon,
-  title,
-  hint,
-}: {
+type EmptyStateProps = {
   icon: ReactNode
   title: string
   hint?: string
-}): JSX.Element {
+}
+
+/** Neutral placeholder for a query that succeeded with nothing to show. */
+export function EmptyState({ icon, title, hint }: EmptyStateProps): JSX.Element {
   return (
     <div className="flex flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border py-16 text-center">
       <div className="text-muted-foreground">{icon}</div>

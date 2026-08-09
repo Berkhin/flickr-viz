@@ -10,7 +10,7 @@ from __future__ import annotations
 from fastapi import APIRouter
 
 from app.api.deps import SearchServiceDep, SettingsDep
-from app.models.schemas import SearchRequest, SearchResponse, SearchResultResponse
+from app.models.schemas import SearchRequest, SearchResponse
 
 router = APIRouter(tags=["search"])
 
@@ -27,8 +27,4 @@ async def search_images(
 ) -> SearchResponse:
     """Rank images by CLIP similarity to a natural-language query."""
     hits = await service.search(payload.query, payload.limit)
-    return SearchResponse(
-        query=payload.query,
-        count=len(hits),
-        results=[SearchResultResponse.from_domain(hit, settings.images_url_prefix) for hit in hits],
-    )
+    return SearchResponse.from_domain(payload.query, hits, settings.images_url_prefix)

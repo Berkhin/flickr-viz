@@ -22,9 +22,11 @@ const queryClient = new QueryClient({
       staleTime: Infinity,
       refetchOnWindowFocus: false,
       retry: (failureCount, error) => {
-        // A 404 or a 422 is a verdict, not a hiccup; only retry transport
-        // failures and server faults.
-        if (error instanceof ApiError && error.status < 500) return false
+        // A 404 or a 422 is a verdict, not a hiccup. Everything else — a 5xx,
+        // or an ApiError carrying NETWORK_ERROR_STATUS because the request
+        // never reached the server — is worth another attempt.
+        const isClientFault = error instanceof ApiError && error.status >= 400 && error.status < 500
+        if (isClientFault) return false
         return failureCount < MAX_RETRIES
       },
     },
