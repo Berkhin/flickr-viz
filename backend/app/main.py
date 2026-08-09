@@ -1,0 +1,98 @@
+"""ASGI application factory and entry point.
+
+Run in development with::
+
+    uvicorn app.main:app --reload --app-dir backend
+
+Everything expensive is created by the lifespan in :mod:`app.core.lifespan`;
+this module only assembles middleware, mounts and routers.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Final
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+
+from app.api.routes import api_router
+from app.core.config import Settings, get_settings
+from app.core.lifespan import lifespan
+from app.core.logging import configure_logging
+
+LOGGER: Final = logging.getLogger(__name__)
+
+_TITLE: Final = "Flickr8k Explorer API"
+_DESCRIPTION: Final = (
+    "Local, offline API over the Flickr8k corpus: paginated browsing, "
+    "per-image captions, dataset statistics, and CLIP text→image semantic search."
+)
+_VERSION: Final = "0.1.0"
+
+
+def _configure_cors(app: FastAPI, settings: Settings) -> None:
+    """Permit the Vite dev server to call the API from the browser.
+
+    ``allow_credentials`` stays off: the API has no auth and sets no cookies, so
+    enabling it would only force Starlette to echo a specific origin instead of
+    a wildcard for no benefit. Methods and headers are listed rather than
+    wildcarded so the preflight response says exactly what is allowed.
+    """
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=list(settings.cors_allow_origins),
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Content-Type"],
+    )
+
+
+def _mount_images(app: FastAPI, settings: Settings) -> None:
+    """Serve the ingested JPEGs so the client can render them directly.
+
+    ``check_dir=False`` because the lifespan already validates the directory
+    and raises a message that names the fix; StaticFiles' own error at
+    construction time would fire before that and read as a stack trace instead.
+
+    Serving originals rather than thumbnails is a deliberate deferral: Flickr8k
+    images are small (a few hundred KB) and the browser is on localhost, so a
+    resize pipeline would be optimising a link with no latency to save.
+    """
+    app.mount(
+        settings.images_url_prefix,
+        StaticFiles(directory=settings.images_dir, check_dir=False),
+        name="images",
+    )
+
+
+def create_app() -> FastAPI:
+    """Build the FastAPI application.
+
+    A factory rather than a module-level construction so tests can build an app
+    against overridden settings without importing side effects.
+
+    Returns:
+        The configured application, ready to serve.
+    """
+    settings = get_settings()
+    configure_logging(settings.log_level)
+
+    app = FastAPI(
+        title=_TITLE,
+        description=_DESCRIPTION,
+        version=_VERSION,
+        lifespan=lifespan,
+    )
+
+    _configure_cors(app, settings)
+    _mount_images(app, settings)
+    app.include_router(api_router, prefix=settings.api_prefix)
+
+    LOGGER.debug("Application assembled with API prefix %s", settings.api_prefix)
+    return app
+
+
+#: Module-level instance for ``uvicorn app.main:app``.
+app = create_app()

@@ -36,3 +36,15 @@ pyarrow==25.0.0
 
 # --- CLI ergonomics ---
 tqdm==4.70.0
+
+# --- Serving API ---
+# Plain `fastapi`, deliberately NOT `fastapi[standard]`: the `standard` extra
+# pulls in fastapi-cloud-cli, which CLAUDE.md §2 rules out (no cloud services,
+# no telemetry). Nothing in that extra is needed to serve this app.
+# uvicorn is likewise unextra'd — `uvicorn[standard]` adds uvloop/httptools,
+# which buy nothing measurable for a single-user localhost tool.
+fastapi==0.141.1       # requires pydantic>=2.9, starlette>=0.46
+starlette==1.6.0       # transitive via fastapi; pinned because 1.x removed on_event
+uvicorn==0.52.1
+pydantic==2.13.4       # already transitive via lancedb; pinned as a direct dep
+pydantic-settings==2.15.0
