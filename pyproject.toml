@@ -1,0 +1,45 @@
+# Tooling configuration only — dependencies live in requirements.txt and the
+# project is not installed as a package.
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["backend", "scripts"]
+
+[tool.ruff.lint]
+select = [
+    "E",    # pycodestyle errors (includes E402, module-level import position)
+    "W",    # pycodestyle warnings
+    "F",    # pyflakes
+    "I",    # import sorting
+    "B",    # bugbear
+    "UP",   # pyupgrade — enforces list[str] / X | None over typing.List
+    "ANN",  # missing type annotations (CLAUDE.md §5.1)
+    "D",    # docstrings (CLAUDE.md §5.1)
+    "PTH",  # flake8-use-pathlib — no os.path
+    "T20",  # flake8-print — no print()
+    "RUF",
+]
+ignore = [
+    "D203",  # incompatible with D211
+    "D213",  # incompatible with D212
+]
+
+[tool.ruff.lint.per-file-ignores]
+# scripts/ are operator-facing CLIs; CLAUDE.md §5.1 permits progress output there.
+"scripts/*" = ["T20"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unreachable = true
+files = ["backend", "scripts"]
+
+# lancedb and datasets ship no py.typed marker. sentence-transformers,
+# transformers, numpy and Pillow do, so they stay fully checked.
+[[tool.mypy.overrides]]
+module = ["lancedb.*", "datasets.*"]
+ignore_missing_imports = true
