@@ -211,6 +211,7 @@ flickr-viz/
 
 - [`CLAUDE.md`](./CLAUDE.md) — project rules, architecture contract, and coding standards
 - [`docs/api.md`](./docs/api.md) — backend endpoint contract and serving-layer decisions
+- [`docs/frontend.md`](./docs/frontend.md) — React client structure, decisions, and verification status
 - [`docs/`](./docs/) — design notes and architectural decisions
 
 ---
