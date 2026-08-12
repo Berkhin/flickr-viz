@@ -25,13 +25,16 @@ consumer of the API and has no fixtures or mock mode.
 
 ```
 src/
-├── App.tsx                  # shell: header (search) / main / footer (stats)
+├── App.tsx                  # shell: header (tabs, search, filters, export) / main / footer
 ├── main.tsx                 # QueryClient + providers
 ├── components/ui/           # shadcn primitives — vendored, not hand-edited
 ├── components/StatusPanel.tsx
 ├── features/
 │   ├── gallery/             # browse grid, cards, pagination hook, view model
 │   ├── search/              # search bar, ranked results, search hook
+│   ├── filters/             # split, caption-text and quality filters; wire encoding
+│   ├── projection/          # embedding map: canvas, viewport maths, palette, hover
+│   ├── export/              # CSV/JSONL download button and mutation
 │   ├── inspector/           # detail dialog + detail hook
 │   └── stats/               # footer counts
 ├── lib/                     # api-client, query-keys, cn()
@@ -45,8 +48,11 @@ Components render, hooks fetch (CLAUDE.md §4.3).
 
 ## Decisions
 
-**Server state is TanStack Query; client state is two `useState` calls.** `App` owns only
-the submitted query and the selected image. The task brief asked for hooks or a light fetch
+**Server state is TanStack Query; client state is four `useState` calls.** `App` owns the
+search target, the corpus filter, which view is showing, and the selected image — and
+nothing else. Query and filter live there rather than per view because they apply to all
+of them: narrowing to one split, searching, then switching to the map must carry both
+constraints across. The task brief asked for hooks or a light fetch
 wrapper and warned off Redux-style stores; TanStack Query is a server-cache rather than a
 global store, and CLAUDE.md §3 mandates it, so the conflict was raised and resolved in its
 favour. Search progress reaches the header through `useIsFetching` rather than by lifting the
@@ -123,10 +129,67 @@ Checked against official docs and the installed versions, per CLAUDE.md §6:
   `getNextPageParam(lastPage, allPages, lastPageParam)`.
 - **React 19.2.8**, **Vite 8.2.1**, **TypeScript 6.0.2**.
 
+**The search target is a union, not two nullable fields.** `SearchTarget` is
+`{kind: 'text', query}` or `{kind: 'image', imageId}`. The backend requires exactly one and
+rejects a body carrying both, so a client shape that cannot express the invalid state is a
+client that cannot send the invalid request. It also means the ranked views, the map's
+highlight and the export scope all switch on one discriminant rather than each re-deriving
+"are we searching by text or by image".
+
+**The quality findings are filters, not a report.** `near-duplicate`, `cross-split-duplicate`
+and `weak-captions` sit in `FilterBar` beside the split chips, and the backend resolves each
+to a set of ids. That is the whole reason there is no "Data quality" tab: a finding
+delivered as a filter arrives already composed with the split and caption filters, already
+paginated by the existing grid, and already exportable. The row is hidden unless
+`analysis_available` — a control that can only ever return nothing is worse than no control.
+
+**The inspector no longer seeds from a search hit.** It used to, to save a request. The
+detail endpoint now also returns the image's quality measurements, which a search hit does
+not carry, so seeding would populate the shared cache entry with `analysis: null` —
+asserting the absence of a measurement that exists. One extra request over loopback is the
+cheaper mistake.
+
+## The map view
+
+`features/projection/` is the one slice that is not a list of cards, and it is split so
+that no file mixes concerns that fail differently:
+
+| File | Owns |
+|---|---|
+| `useProjection.ts` | The query (`staleTime: Infinity` — a build artefact cannot change mid-session) and the `Float32Array` the hot loops walk |
+| `scatter-viewport.ts` | Pure maths: world↔screen, hit test, box query |
+| `scatter-render.ts` | Pixels — batched fills, one path per colour |
+| `scatter-palette.ts` | Reading theme colours out of CSS custom properties |
+| `ScatterCanvas.tsx` | Events and interaction state |
+| `HoverCard.tsx`, `ProjectionView.tsx` | Preview, legend, caption, selection toolbar |
+
+Three decisions in there are load-bearing:
+
+**One transform, derived in one place.** `scatterTransform()` produces the origin and
+scale that the renderer, the hit test and the box query all use. They each inline the
+arithmetic — they run over thousands of points per frame — but none of them *derives* it.
+If any of the three computed its own, points would draw in one place and respond to the
+cursor in another, and the symptom would be "clicking is slightly off" rather than
+anything greppable.
+
+**`useElementSize` returns a callback ref, not a `useRef` object.** The view renders a
+skeleton while the projection loads, so the measured element does not exist on first
+mount. An effect keyed on a ref object runs once against `null`, never attaches the
+observer, and never re-runs — the canvas stays at its default 300×150 and paints nothing.
+The headless check therefore asserts on the canvas's backing-store size rather than
+trusting a screenshot, because a blank canvas and a canvas of the wrong size look alike.
+
+**Split colours come from `--chart-1…5`.** Shadcn's neutral base defines those five slots
+as a greyscale ramp, which cannot carry identity — three splits would be three
+indistinguishable greys — so this theme defines them as hues instead, in fixed order,
+validated as a set against both theme surfaces for colour-vision deficiency and contrast. Identity is never carried by
+colour alone: the legend and the hover card both name the split in text.
+
 ## Verification status
 
 `typecheck`, `lint`, `format:check` and `build` all pass. The UI was driven in headless
-Chrome against the live API and the 25-row smoke index (`scripts/ingest.py --limit 25`):
+Chrome over the Chrome DevTools Protocol against the live API and the **full 8 000-image
+index**:
 
 - gallery renders 25 cards; footer reports 25 total / 25 train
 - inspector opened from a grid card fetches and shows all five captions; Escape closes it
@@ -135,10 +198,26 @@ Chrome against the live API and the 25-row smoke index (`scripts/ingest.py --lim
 - inspector opened from a search hit shows captions plus `similarity 0.3440`
 - Load More paginates 10 → 20 → 25 and disappears on the short final page (temporarily
   reducing `GALLERY_PAGE_SIZE`, since 25 rows never fill the real 50-row page)
+- the map paints all 8 000 points (canvas backing store matches its CSS box; 62 625
+  non-transparent pixels) with the three splits in distinct hues
+- selecting the `test` split leaves the caption reading "8 000 images · 1 000 match the
+  filter, the rest are dimmed"
+- hovering a point shows its thumbnail, id, split badge and first caption
+- shift-dragging a rectangle selects 4 118 points and reveals "Export 4 118 selected"
+- with a search active, its 30 hits render in the ink colour at double radius and sit in
+  one region of the cloud rather than scattered through it
+- the quality row appears only with an analysis loaded; selecting "Split leakage" narrows
+  the grid to 32 images and the footer reports "22 pairs"
+- the inspector shows the nearest neighbour as a clickable id, flags it in the destructive
+  colour above the 0.95 threshold, and reports the image's own caption rank
+- "Find similar" switches the ranked view to that image's neighbours
 
 **Not yet covered:** no automated test suite — no Vitest, no React Testing Library, no e2e.
-The verification above was scripted but manual, and nothing guards against regression. The
-`ErrorNotice` paths were not exercised against a real failure (the backend never errored
-during the run), and the app has only been viewed at 1600×1100 — the responsive ramp below
-`sm` is unverified. Image→image search and the caption/vocabulary statistics described in
-the README are backend features that do not exist yet, so the UI has no surface for them.
+The verification above was scripted but manual, and nothing guards against regression —
+`scatter-viewport.ts` was extracted as pure functions precisely so it *could* be unit
+tested, and it still has none. The `ErrorNotice` paths were not exercised against a real
+failure (the backend never errored during the run), and the app has only been viewed at
+1600×1100 — the responsive ramp below `sm` is unverified, and the map assumes a pointer:
+there is no touch pinch-zoom. Only the light theme was exercised; the dark palette was
+validated numerically but never rendered. The caption/vocabulary statistics named as a goal
+in `CLAUDE.md` are still unbuilt on both sides, so the UI has no surface for them.

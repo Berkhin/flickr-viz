@@ -26,6 +26,12 @@ class Settings(BaseSettings):
             ``scripts/ingest.py``. Everything else under ``data/`` is derived
             from it, so relocating the corpus is a single override.
         lancedb_table_name: Table written by the ingestion script.
+        projection_file_name: Artefact written by ``scripts/project.py``. Its
+            absence is not an error — the map view is simply unavailable, and
+            the rest of the application serves normally.
+        analysis_file_name: Artefact written by ``scripts/analyze.py``, optional
+            on the same terms: without it the data-quality filters do not
+            appear.
         clip_model_id: Bi-encoder used for *text* queries. It must be the same
             checkpoint the images were embedded with — a mismatch silently
             yields a shared space that isn't shared, and search degrades to
@@ -42,6 +48,10 @@ class Settings(BaseSettings):
             Defaults to Vite's dev server on both loopback spellings.
         images_url_prefix: Mount point for the static image files.
         api_prefix: Common prefix for all JSON endpoints.
+        frontend_dist_dir: Compiled SPA to serve from the application root.
+            ``None`` in development, where Vite serves the client on its own
+            port and this process is API-only. The container image sets it, so
+            one port serves both and no CORS hop is involved.
         log_level: Root log level name.
     """
 
@@ -55,6 +65,8 @@ class Settings(BaseSettings):
 
     data_dir: Path = _REPO_ROOT / "data"
     lancedb_table_name: str = "images"
+    projection_file_name: str = "projection.json"
+    analysis_file_name: str = "analysis.json"
 
     clip_model_id: str = "clip-ViT-B-32"
     torch_device: Literal["cpu"] = "cpu"
@@ -67,6 +79,7 @@ class Settings(BaseSettings):
 
     images_url_prefix: str = "/images"
     api_prefix: str = "/api"
+    frontend_dist_dir: Path | None = None
     log_level: str = "INFO"
 
     @property
@@ -78,6 +91,16 @@ class Settings(BaseSettings):
     def lancedb_dir(self) -> Path:
         """Directory backing the embedded LanceDB database."""
         return self.data_dir / "lancedb"
+
+    @property
+    def projection_path(self) -> Path:
+        """File holding the pre-computed 2-D coordinates, if one was built."""
+        return self.data_dir / self.projection_file_name
+
+    @property
+    def analysis_path(self) -> Path:
+        """File holding the data-quality measurements, if they were computed."""
+        return self.data_dir / self.analysis_file_name
 
 
 @lru_cache(maxsize=1)

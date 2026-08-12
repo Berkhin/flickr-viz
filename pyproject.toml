@@ -41,12 +41,13 @@ files = ["backend", "scripts"]
 # --app-dir backend); this is what lets mypy resolve those imports too.
 mypy_path = ["backend"]
 
-# lancedb, datasets and pyarrow ship no py.typed marker. sentence-transformers,
-# transformers, numpy and Pillow do, so they stay fully checked.
-# pyarrow is imported only by the test doubles, which build a real Arrow table
-# for the one repository method that reads one.
+# lancedb, datasets, pyarrow and scikit-learn ship no py.typed marker.
+# sentence-transformers, transformers, numpy and Pillow do, so they stay fully
+# checked. pyarrow is imported only by the test doubles, which build a real
+# Arrow table for the one repository method that reads one; sklearn only by the
+# offline projection script, for its t-SNE implementation.
 [[tool.mypy.overrides]]
-module = ["lancedb.*", "datasets.*", "pyarrow.*"]
+module = ["lancedb.*", "datasets.*", "pyarrow.*", "sklearn.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

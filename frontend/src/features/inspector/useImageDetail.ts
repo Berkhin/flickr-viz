@@ -4,23 +4,22 @@ import { useQuery, type UseQueryResult } from '@tanstack/react-query'
 
 import { fetchImageDetail } from '@/lib/api-client'
 import { queryKeys } from '@/lib/query-keys'
-import type { ImageDetail } from '@/types/api'
+import type { InspectedImage } from '@/types/api'
 
 /**
  * Fetch one image's detail record.
  *
+ * Search responses embed the full caption record for each hit, so this used to
+ * be seeded from one to save a request. It no longer is: the endpoint now also
+ * returns the image's quality measurements, which a search hit does not carry,
+ * and seeding would populate the shared cache entry with `analysis: null` —
+ * asserting the absence of a measurement that exists. One extra request over
+ * loopback is the cheaper mistake.
+ *
  * @param imageId Image to inspect, or `null` when nothing is selected — the
  *   query stays disabled rather than the caller conditionally calling a hook.
- * @param seed A detail record the caller already holds. Search responses embed
- *   the full record for every hit, so opening the inspector on a search result
- *   can render immediately instead of re-fetching what is already in memory.
- *   Passed as `initialData`, which seeds the shared cache entry, so a later
- *   visit to the same image from the browse grid is served from it too.
  */
-export function useImageDetail(
-  imageId: string | null,
-  seed?: ImageDetail,
-): UseQueryResult<ImageDetail, Error> {
+export function useImageDetail(imageId: string | null): UseQueryResult<InspectedImage, Error> {
   return useQuery({
     queryKey: queryKeys.dataset.detail(imageId ?? ''),
     queryFn: ({ signal }) => {
@@ -30,6 +29,5 @@ export function useImageDetail(
       return fetchImageDetail(imageId, signal)
     },
     enabled: imageId !== null,
-    initialData: seed,
   })
 }

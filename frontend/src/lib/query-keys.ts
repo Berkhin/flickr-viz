@@ -5,17 +5,32 @@
  * cache entry can be found and invalidated from anywhere without re-deriving
  * the array literal — and so a typo produces a type error instead of a silent
  * second cache entry.
+ *
+ * Anything that changes the *result set* belongs in the key, which is why the
+ * filter is threaded through `list` and `query`. It goes in as
+ * {@link filterCacheKey}'s canonical form so that two selections differing only
+ * in the order the user clicked them share one cache entry.
  */
+
+import { filterCacheKey, type ImageFilter } from '@/features/filters/image-filter'
+import type { SearchTarget } from '@/lib/api-client'
 
 export const queryKeys = {
   dataset: {
     all: ['dataset'] as const,
     stats: () => [...queryKeys.dataset.all, 'stats'] as const,
-    list: (pageSize: number) => [...queryKeys.dataset.all, 'list', { pageSize }] as const,
+    list: (pageSize: number, filter: ImageFilter) =>
+      [...queryKeys.dataset.all, 'list', { pageSize, filter: filterCacheKey(filter) }] as const,
     detail: (imageId: string) => [...queryKeys.dataset.all, 'detail', imageId] as const,
+  },
+  projection: {
+    all: ['projection'] as const,
+    map: (filter: ImageFilter) =>
+      [...queryKeys.projection.all, { filter: filterCacheKey(filter) }] as const,
   },
   search: {
     all: ['search'] as const,
-    query: (query: string, limit: number) => [...queryKeys.search.all, { query, limit }] as const,
+    target: (target: SearchTarget | null, limit: number, filter: ImageFilter) =>
+      [...queryKeys.search.all, { target, limit, filter: filterCacheKey(filter) }] as const,
   },
 } as const

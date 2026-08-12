@@ -11,16 +11,16 @@ from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Path, Query, status
 
-from app.api.deps import DatasetServiceDep, SettingsDep
+from app.api.deps import DatasetServiceDep, ImageFilterDep, ResourcesDep, SettingsDep
 from app.exceptions import ImageNotFoundError
 from app.models.schemas import (
     DEFAULT_PAGE_SIZE,
     MAX_PAGE_SIZE,
     DatasetStatsResponse,
     ErrorResponse,
-    ImageDetailResponse,
     ImageId,
     ImagePageResponse,
+    InspectedImageResponse,
 )
 
 router = APIRouter(prefix="/dataset", tags=["dataset"])
@@ -33,10 +33,22 @@ router = APIRouter(prefix="/dataset", tags=["dataset"])
     response_model=DatasetStatsResponse,
     summary="Corpus-level counts",
 )
-async def get_dataset_stats(service: DatasetServiceDep) -> DatasetStatsResponse:
-    """Return the total image count and the per-split breakdown."""
+async def get_dataset_stats(
+    service: DatasetServiceDep,
+    resources: ResourcesDep,
+) -> DatasetStatsResponse:
+    """Return the corpus counts, plus whether the map view is available.
+
+    The availability flag rides along here rather than living on its own
+    endpoint so the client learns it in a request it already makes on load, and
+    can render the navigation correctly the first time.
+    """
     stats = await service.get_stats()
-    return DatasetStatsResponse.from_domain(stats)
+    return DatasetStatsResponse.from_domain(
+        stats,
+        projection_available=resources.projection_repository is not None,
+        analysis_available=resources.analysis_repository is not None,
+    )
 
 
 @router.get(
@@ -47,29 +59,34 @@ async def get_dataset_stats(service: DatasetServiceDep) -> DatasetStatsResponse:
 async def list_images(
     service: DatasetServiceDep,
     settings: SettingsDep,
+    image_filter: ImageFilterDep,
     offset: Annotated[int, Query(ge=0, description="Rows to skip.")] = 0,
     limit: Annotated[
         int,
         Query(ge=1, le=MAX_PAGE_SIZE, description="Maximum rows to return."),
     ] = DEFAULT_PAGE_SIZE,
 ) -> ImagePageResponse:
-    """Return one page of image summaries plus the corpus total."""
-    page = await service.list_images(offset=offset, limit=limit)
+    """Return one page of image summaries plus the matching and corpus totals.
+
+    ``offset`` walks the *filtered* sequence, so paging stays consistent while a
+    filter is active.
+    """
+    page = await service.list_images(offset=offset, limit=limit, image_filter=image_filter)
     return ImagePageResponse.from_domain(page, settings.images_url_prefix)
 
 
 @router.get(
     "/{image_id}",
-    response_model=ImageDetailResponse,
-    summary="Image detail with all reference captions",
+    response_model=InspectedImageResponse,
+    summary="Image detail with all reference captions and quality measurements",
     responses={status.HTTP_404_NOT_FOUND: {"model": ErrorResponse}},
 )
 async def get_image(
     service: DatasetServiceDep,
     settings: SettingsDep,
     image_id: Annotated[ImageId, Path(description="Flickr photo id.")],
-) -> ImageDetailResponse:
-    """Return a single image with its captions.
+) -> InspectedImageResponse:
+    """Return a single image with its captions and, if computed, its analysis.
 
     Raises:
         HTTPException: 404 when the id is not in the index. This is the only
@@ -77,10 +94,10 @@ async def get_image(
             own message is reused rather than composed a second time here.
     """
     try:
-        detail = await service.get_image(image_id)
+        inspected = await service.get_image(image_id)
     except ImageNotFoundError as error:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=str(error),
         ) from error
-    return ImageDetailResponse.from_domain(detail, settings.images_url_prefix)
+    return InspectedImageResponse.from_domain(inspected, settings.images_url_prefix)

@@ -25,6 +25,16 @@ class ImageNotFoundError(Flickr8kError):
         self.image_id = image_id
 
 
+class ProjectionUnavailableError(Flickr8kError):
+    """The 2-D projection has not been computed for this data directory.
+
+    Unlike :class:`DatasetUnavailableError` this is *not* a startup failure. The
+    map view is an optional capability layered on an optional artefact, so the
+    application serves everything else and reports this per request, letting the
+    client hide the view rather than the whole app breaking.
+    """
+
+
 class DatasetUnavailableError(Flickr8kError):
     """The on-disk artefacts the API reads are missing or unreadable.
 
