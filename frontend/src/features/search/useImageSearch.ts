@@ -2,7 +2,8 @@
 
 import { useQuery, type UseQueryResult } from '@tanstack/react-query'
 
-import { searchImages } from '@/lib/api-client'
+import type { ImageFilter } from '@/features/filters/image-filter'
+import { searchImages, type SearchTarget } from '@/lib/api-client'
 import { queryKeys } from '@/lib/query-keys'
 import type { SearchResponse } from '@/types/api'
 
@@ -17,16 +18,22 @@ export const SEARCH_RESULT_LIMIT = 30
  * cache entry, so re-running a previous search is instant — worth having, since
  * the backend has to run a CPU forward pass through CLIP's text encoder.
  *
- * @param query Trimmed search string; `''` means "not searching".
+ * @param target What to rank against, or `null` when not searching.
+ * @param filter Corpus narrowing applied before ranking, not after it.
  * @param limit Maximum hits to return.
  */
 export function useImageSearch(
-  query: string,
+  target: SearchTarget | null,
+  filter: ImageFilter,
   limit: number = SEARCH_RESULT_LIMIT,
 ): UseQueryResult<SearchResponse, Error> {
   return useQuery({
-    queryKey: queryKeys.search.query(query, limit),
-    queryFn: ({ signal }) => searchImages({ query, limit }, signal),
-    enabled: query.length > 0,
+    queryKey: queryKeys.search.target(target, limit, filter),
+    queryFn: ({ signal }) => {
+      // Unreachable while `enabled` is false.
+      if (target === null) throw new Error('useImageSearch: no search target')
+      return searchImages({ target, limit, filter }, signal)
+    },
+    enabled: target !== null,
   })
 }

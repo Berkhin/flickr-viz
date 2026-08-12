@@ -16,20 +16,34 @@ from functools import partial
 import anyio.to_thread
 
 from app.exceptions import ImageNotFoundError
-from app.models.domain import DatasetStats, ImageDetail, ImagePage
+from app.models.domain import (
+    DatasetStats,
+    ImageFilter,
+    ImagePage,
+    InspectedImage,
+)
+from app.repositories.analysis_repository import AnalysisRepository
 from app.repositories.image_repository import ImageRepository
 
 
 class DatasetService:
     """Read-side operations over the ingested Flickr8k index."""
 
-    def __init__(self, repository: ImageRepository) -> None:
-        """Bind the service to a repository.
+    def __init__(
+        self,
+        repository: ImageRepository,
+        analysis: AnalysisRepository | None = None,
+    ) -> None:
+        """Bind the service to its sources.
 
         Args:
             repository: Source of image records.
+            analysis: Data-quality measurements, when the offline pass has been
+                run. Optional throughout: every method below degrades to the
+                pre-analysis answer rather than failing.
         """
         self._repository = repository
+        self._analysis = analysis
 
     async def get_stats(self) -> DatasetStats:
         """Compute corpus-level counts for the dashboard.
@@ -39,21 +53,39 @@ class DatasetService:
         """
         total = await anyio.to_thread.run_sync(self._repository.count)
         by_split = await anyio.to_thread.run_sync(self._repository.count_by_split)
-        return DatasetStats(total_images=total, images_by_split=by_split)
+        return DatasetStats(
+            total_images=total,
+            images_by_split=by_split,
+            near_duplicate_images=(
+                None if self._analysis is None else len(self._analysis.ids_for("near-duplicate"))
+            ),
+            cross_split_duplicate_pairs=(
+                None if self._analysis is None else self._analysis.cross_split_pair_count
+            ),
+            caption_retrieval=None if self._analysis is None else self._analysis.caption_retrieval,
+        )
 
-    async def list_images(self, *, offset: int, limit: int) -> ImagePage:
+    async def list_images(
+        self,
+        *,
+        offset: int,
+        limit: int,
+        image_filter: ImageFilter | None = None,
+    ) -> ImagePage:
         """Return one page of image summaries.
 
-        The total is fetched alongside the page because a grid needs it to size
-        its scrollbar, and ``count_rows`` on a Lance table is metadata-only —
-        cheap enough not to warrant a separate round trip from the client.
+        Totals are fetched alongside the page because a grid needs them to size
+        its scrollbar and to report how much of the corpus survived the filter,
+        and both counts are cheap at this scale.
 
         Args:
             offset: Rows to skip; must be non-negative.
             limit: Maximum rows to return; must be positive.
+            image_filter: Narrowing to apply to both the page and its total.
 
         Returns:
-            The requested window together with the corpus total.
+            The requested window, the matching total that paginates it, and the
+            unfiltered corpus total.
 
         Raises:
             ValueError: If ``offset`` is negative or ``limit`` is not positive.
@@ -66,19 +98,40 @@ class DatasetService:
             raise ValueError("limit must be positive")
 
         items = await anyio.to_thread.run_sync(
-            partial(self._repository.list_summaries, offset=offset, limit=limit)
+            partial(
+                self._repository.list_summaries,
+                offset=offset,
+                limit=limit,
+                image_filter=image_filter,
+            )
         )
-        total = await anyio.to_thread.run_sync(self._repository.count)
-        return ImagePage(items=items, total=total, offset=offset, limit=limit)
+        corpus_total = await anyio.to_thread.run_sync(self._repository.count)
+        # Only pay for the second scan when a filter could actually change the
+        # answer; unfiltered, the two counts are the same number by definition.
+        total = (
+            corpus_total
+            if image_filter is None or image_filter.is_empty
+            else await anyio.to_thread.run_sync(partial(self._repository.count, image_filter))
+        )
+        return ImagePage(
+            items=items,
+            total=total,
+            corpus_total=corpus_total,
+            offset=offset,
+            limit=limit,
+        )
 
-    async def get_image(self, image_id: str) -> ImageDetail:
-        """Fetch a single image with all of its reference captions.
+    async def get_image(self, image_id: str) -> InspectedImage:
+        """Fetch a single image with its captions and its measurements.
 
         Args:
             image_id: Flickr photo id.
 
         Returns:
-            The full record.
+            The full record, with quality measurements attached when they
+            exist. A missing analysis leaves ``analysis`` ``None`` rather than
+            failing: inspecting an image must not depend on an optional
+            offline step.
 
         Raises:
             ImageNotFoundError: If no row carries that id. The route maps this
@@ -87,4 +140,7 @@ class DatasetService:
         detail = await anyio.to_thread.run_sync(self._repository.get_by_id, image_id)
         if detail is None:
             raise ImageNotFoundError(image_id)
-        return detail
+        return InspectedImage(
+            detail=detail,
+            analysis=None if self._analysis is None else self._analysis.get(image_id),
+        )

@@ -25,7 +25,9 @@ from sentence_transformers import SentenceTransformer
 
 from app.core.config import Settings, get_settings
 from app.exceptions import DatasetUnavailableError
+from app.repositories.analysis_repository import AnalysisRepository
 from app.repositories.image_repository import ImageRepository
+from app.repositories.projection_repository import ProjectionRepository
 
 LOGGER: Final = logging.getLogger(__name__)
 
@@ -46,11 +48,19 @@ class AppResources:
         settings: The resolved configuration this process started with.
         clip_model: The CLIP bi-encoder, used only for encoding text queries.
         image_repository: Open handle to the ingested index.
+        projection_repository: The 2-D map, or ``None`` when the optional
+            projection step has not been run. Typed optional rather than
+            defaulted to an empty projection so that "not computed" and
+            "computed and empty" stay distinguishable.
+        analysis_repository: Data-quality measurements, or ``None`` on the same
+            terms.
     """
 
     settings: Settings
     clip_model: SentenceTransformer
     image_repository: ImageRepository
+    projection_repository: ProjectionRepository | None
+    analysis_repository: AnalysisRepository | None
 
 
 def _verify_data_layout(settings: Settings) -> None:
@@ -104,6 +114,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     clip_model = SentenceTransformer(settings.clip_model_id, device=settings.torch_device)
 
     repository = ImageRepository.open(settings.lancedb_dir, settings.lancedb_table_name)
+    projection = ProjectionRepository.load(settings.projection_path)
+    analysis = AnalysisRepository.load(settings.analysis_path)
 
     # setattr rather than `app.state.resources = ...` so the attribute name
     # lives in one constant shared with the dependency that reads it back.
@@ -114,6 +126,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             settings=settings,
             clip_model=clip_model,
             image_repository=repository,
+            projection_repository=projection,
+            analysis_repository=analysis,
         ),
     )
     LOGGER.info("Startup complete — serving images from %s", settings.images_dir)

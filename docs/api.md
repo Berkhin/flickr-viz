@@ -1,7 +1,7 @@
 # Backend API — contract and design decisions
 
 Recorded per CLAUDE.md §7. Covers the serving layer only; the offline pipeline is
-documented in `scripts/ingest.py`.
+documented in `scripts/ingest.py` and `scripts/project.py`.
 
 ## Running
 
@@ -15,19 +15,104 @@ The process refuses to start if `data/images/` or the LanceDB table is missing, 
 message naming `scripts/ingest.py`. The API is a pure reader of what that script
 produces (CLAUDE.md §4.2) and never writes to the index.
 
+`data/projection.json` and `data/analysis.json` are treated differently on purpose: both
+are **optional**. If it is
+absent or unparseable the process starts normally, `/api/dataset/stats` reports
+`projection_available: false`, and `/api/projection` answers `404` with a message naming
+`scripts/project.py`; `analysis_available` reports the other, and the quality filters
+resolve to nothing without it. A missing optional capability should degrade one feature,
+not the application.
+
 ## Endpoints
 
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` | `/api/dataset/stats` | Total image count and per-split breakdown |
 | `GET` | `/api/dataset?offset=&limit=` | Paginated summaries (`limit` ≤ 200, default 50) |
-| `GET` | `/api/dataset/{id}` | One image with all reference captions; `404` if absent |
-| `POST` | `/api/search` | Text→image CLIP search; body `{"query": str, "limit": int}` |
+| `GET` | `/api/dataset/{id}` | One image: `{image, analysis}`; `404` if absent |
+| `POST` | `/api/search` | CLIP search by text or by example; body carries exactly one of `query` / `image_id` |
+| `GET` | `/api/projection` | Every image's 2-D position and filter-match flag; `404` if not computed |
+| `POST` | `/api/export` | CSV/JSONL manifest; body `{"format", "ids", "query", "limit", "splits", "caption_contains"}` |
 | `GET` | `/images/{file_name}` | Original JPEGs, served by `StaticFiles` |
 
 Every image object carries a root-relative `image_url` (e.g. `/images/123_abc.jpg`), so
 the client never composes paths itself. Relative rather than absolute so the same
 response is valid whether the browser reaches the API directly or through the Vite proxy.
+
+### Filtering
+
+`GET /api/dataset` and `GET /api/projection` take `split` (repeatable), `caption_contains`
+and `quality_flag`; `POST /api/search` and `POST /api/export` take the same three as
+`splits`, `caption_contains` and `quality_flag` in the body. All four resolve to one `ImageFilter` domain
+object, and only `app/repositories/filters.py` turns it into SQL.
+
+Three properties are worth stating because each fails silently rather than loudly:
+
+- **Search pre-filters.** `where(expr, prefilter=True)` narrows the candidate set *before*
+  the k-NN scan. With a post-filter, `limit=20` inside one split would return the
+  survivors of the global top 20 — fewer than 20 results, with no error.
+- **`%` and `_` in a caption filter are literal.** They are escaped and the predicate
+  declares `ESCAPE '\'`. Verified against the real table: unescaped, `%` matches all
+  8 000 rows.
+- **A filtered page reports two totals.** `total` counts matches and drives pagination;
+  `corpus_total` is the unfiltered size, so the UI can say "2 014 of 8 000".
+- **A quality flag is not a predicate on a row.** It comes from an offline artefact, so it
+  is resolved to an id set once, at the route boundary, and compiled into an ordinary
+  `id IN (…)`. That is what lets it intersect the other two filters, paginate, and reach
+  export without any of those paths knowing it exists. Requested with no analysis loaded,
+  it resolves to the *empty* set and compiles to `false` — unsatisfiable, not ignored.
+
+### `GET /api/dataset/{id}`
+
+The response is **nested**: `{"image": {…captions…}, "analysis": {…} | null}` rather than
+the record at the top level. The two halves come from different places — captions from the
+index, measurements from an optional artefact — and nesting keeps "no analysis has been
+computed" expressible as `null` instead of as a record with zeroed fields.
+
+`analysis` carries the image's nearest neighbour, the cosine to it, and `caption_rank`:
+the median position of this image when each of its own captions is used as a query.
+`caption_rank` is itself nullable, because `scripts/analyze.py --no-captions` produces
+everything else without it.
+
+### Search by example
+
+`POST /api/search` accepts `image_id` in place of `query`, and a `model_validator` rejects
+a body carrying both or neither. This is the cheapest thing the API does: the image's
+embedding was computed during ingestion, so there is **no inference at all** — a keyed read
+and the same brute-force scan a text search ends with. The query image is dropped from its
+own results, and one extra candidate is requested so the caller still gets the count it
+asked for.
+
+### `GET /api/projection`
+
+Returns the whole cloud in one response, unpaged. A scatter plot missing a page is not a
+smaller plot, it is a wrong one. On the full corpus that is ~695 KB of JSON, which
+`GZipMiddleware` compresses to ~174 KB — one request, cached for the session.
+
+Points that fall *outside* the filter are still returned, flagged `matches: false`, so the
+client can dim rather than drop them. Where a subset sits relative to the rest of the
+corpus is the question the view exists to answer.
+
+The payload deliberately carries no `image_url` and no captions: at 8 000 points those
+fields would add most of a megabyte of near-duplicate strings. The client fetches the full
+record from `/api/dataset/{id}` when the user hovers a point, which reuses the cache entry
+the inspector already fills.
+
+`explained_variance_ratio` is `null` for t-SNE rather than zero — for t-SNE the quantity
+is undefined, and a zero would read as "explains nothing".
+
+### `POST /api/export`
+
+`POST` rather than `GET` because a region selected on the map is potentially thousands of
+ids, which no URL should carry. Three sources, in precedence order: an explicit `ids` list,
+then `query` (re-ranked server-side, so the file corresponds to a reproducible query rather
+than to whatever the client had loaded), then everything matching the filter.
+
+The filter is **not** re-applied to an explicit `ids` list: the user selected those exact
+images, and dropping some because a filter moved underneath would be a surprise.
+
+The response is a `StreamingResponse` generated lazily and paged out of the store 500 rows
+at a time, so a whole-corpus export never materialises 8 000 records at once.
 
 ## Decisions
 
@@ -93,22 +178,46 @@ tool, and both ship native code that would need macOS x86_64 wheels.
 
 ## Verification status
 
-All endpoints exercised against the live server with the current 25-row smoke-test index
-(`scripts/ingest.py --limit 25`): stats, first/tail pagination pages, detail, `404` on an
-unknown id, `422` on a malformed id, static image delivery, path-traversal rejection, CORS
-preflight (allowed and refused origins), search-payload bounds, and two semantic queries
-returning sensible cross-modal rankings. `ruff check` and `mypy --strict` both pass.
+All endpoints exercised against the live server on the **full 8 000-image index**: stats,
+first/tail pagination pages, detail, `404` on an unknown id, `422` on a malformed id, static
+image delivery, path-traversal rejection, CORS preflight (allowed and refused origins),
+search-payload bounds, and two semantic queries returning sensible cross-modal rankings.
 
-Since then the manual pass has been backed by an automated one: `backend/tests/test_api.py`
-(30 cases, ~0.5 s) drives the same contract through `TestClient`, with only `lancedb.connect`
+The filtering, projection and export paths were verified the same way, against the real
+store rather than the double:
+
+| Check | Result |
+|---|---|
+| `count_rows(filter=…)` for `split = 'test'` | 1 000 of 8 000 |
+| `caption_contains=dog` | 2 014 rows; with `split=train`, 242 |
+| `caption_contains=%` (literal) | 0 rows — escaping holds |
+| `split=TEST` (malformed) | `422` |
+| Filtered k-NN, `limit=5`, `splits=["test"]` | 5 hits, all in `test` — pre-filter confirmed |
+| `GET /api/projection` | 695 KB raw, 174 KB gzipped, 0.28 s |
+| `GET /api/projection?split=test` | `count` 8 000, `match_count` 1 000 |
+| Export of the `train`+`dog` slice | 1 528 rows in 0.37 s, `score` column empty |
+| Ranked export | scores present and descending; coordinates populated |
+| `analyze.py --no-captions` on the full corpus | 52 pairs above 0.95, **22 crossing a split**, ~4 s |
+| Full `analyze.py` | R@1 29.82%, R@5 53.29%, R@10 63.28% over 40 000 captions, ~9 min |
+| `quality_flag=near-duplicate` / `cross-split-duplicate` / `weak-captions` | 63 / 32 / 200 images |
+| `quality_flag=cross-split-duplicate&split=test` | 10 images — the flag intersects the split filter |
+| `POST /search` with `image_id` of the duplicated kayak photo | its byte-identical twin first, cosine 1.0 |
+
+`ruff check`, `ruff format --check` and `mypy --strict` all pass.
+
+The manual pass is backed by an automated one: `backend/tests/test_api.py`
+(97 cases, ~2 s) drives the same contract through `TestClient`, with only `lancedb.connect`
 and the `SentenceTransformer` constructor stubbed — the lifespan, dependency wiring,
 services, repository row mapping and Pydantic serialization all run for real. Fixtures and
 the in-memory LanceDB double live in `backend/tests/conftest.py`.
+
+That double **evaluates** filter predicates instead of recording them, and raises on any
+clause shape it does not recognise. Without that, every filtering test would pass whether
+or not the filter did anything.
 
 **Not yet covered:** the repository is tested only against that hand-written double, so no
 automated check would notice if lancedb's real query-builder semantics drifted from what it
 models (vector dimensionality, filter parsing and scan ordering are all approximated).
 Path-traversal rejection and CORS preflight remain manually verified — both are handled by
 middleware and static-file mounting that `TestClient` does not exercise the same way. There
-is no suite below the API boundary; the empty `backend/tests/{unit,integration}/` scaffold
-directories have been removed rather than left standing in for one.
+is no suite below the API boundary.

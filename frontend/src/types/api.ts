@@ -30,11 +30,39 @@ export type ImageDetail = ImageSummary & {
 /** One page of summaries plus the totals a paginator needs (`ImagePageResponse`). */
 export type ImagePage = {
   items: ImageSummary[]
-  /** Images in the whole corpus, not just this page. */
+  /** Images matching the active filter; this is what paginates. */
   total: number
+  /** Images in the whole index, ignoring the filter. Equals `total` when unfiltered. */
+  corpus_total: number
   offset: number
   limit: number
   has_more: boolean
+}
+
+/** Data-quality findings the offline pass can select (`QualityFlag`). */
+export type QualityFlag = 'near-duplicate' | 'cross-split-duplicate' | 'weak-captions'
+
+/** What the offline pass measured about one image (`ImageAnalysisResponse`). */
+export type ImageAnalysis = {
+  nearest_neighbour_id: string
+  /** Near 1.0 is a duplicate or a re-shoot; the corpus median is about 0.83. */
+  nearest_neighbour_similarity: number
+  /** Median rank of this image under its own captions; null if not measured. */
+  caption_rank: number | null
+}
+
+/** An image with its captions and, when computed, its measurements (`InspectedImageResponse`). */
+export type InspectedImage = {
+  image: ImageDetail
+  analysis: ImageAnalysis | null
+}
+
+/** Corpus recall of its own captions (`CaptionRetrievalResponse`). */
+export type CaptionRetrieval = {
+  recall_at_1: number
+  recall_at_5: number
+  recall_at_10: number
+  captions: number
 }
 
 /** Corpus-level counts (`DatasetStatsResponse`). */
@@ -42,6 +70,17 @@ export type DatasetStats = {
   total_images: number
   /** Row count per split; only splits present in the index are listed. */
   images_by_split: Record<string, number>
+  /**
+   * Whether `GET /projection` will succeed. Lets the shell hide the map tab
+   * instead of discovering the absence through a failed request.
+   */
+  projection_available: boolean
+  /** Whether the data-quality artefact exists; gates the quality filters. */
+  analysis_available: boolean
+  near_duplicate_images: number | null
+  /** Near-duplicate pairs spanning two splits — the evaluation-leakage count. */
+  cross_split_duplicate_pairs: number | null
+  caption_retrieval: CaptionRetrieval | null
 }
 
 /** One ranked hit (`SearchResultResponse`). */
@@ -51,6 +90,40 @@ export type SearchResult = {
   /** Cosine similarity in [-1, 1]; higher is a closer match. */
   score: number
 }
+
+/** One image's position on the embedding map (`ProjectionPointResponse`). */
+export type ProjectionPoint = {
+  id: string
+  split: string
+  /** Normalised to about [-1, 1]. */
+  x: number
+  /** Same scale as `x` — never scale the axes independently. */
+  y: number
+  /** False when the image falls outside the active filter; dim, do not drop. */
+  matches: boolean
+}
+
+/** The whole embedding map (`ProjectionResponse`). */
+export type Projection = {
+  /** `pca` or `tsne`. */
+  method: string
+  count: number
+  match_count: number
+  /**
+   * Share of total variance per component, for PCA. `null` for t-SNE, where the
+   * quantity is undefined. Low values mean broad structure, not clusters.
+   */
+  explained_variance_ratio: number[] | null
+  points: ProjectionPoint[]
+}
+
+/**
+ * Formats `POST /api/export` can produce (`ExportFormat`).
+ *
+ * `csv` flattens captions into fixed columns for spreadsheets and pandas;
+ * `jsonl` keeps them as a list and is the lossless one.
+ */
+export type ExportFormat = 'csv' | 'jsonl'
 
 /** The full ranked result set for one query (`SearchResponse`). */
 export type SearchResponse = {

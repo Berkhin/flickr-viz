@@ -19,7 +19,8 @@ import numpy as np
 from numpy.typing import NDArray
 from sentence_transformers import SentenceTransformer
 
-from app.models.domain import SearchHit
+from app.exceptions import ImageNotFoundError
+from app.models.domain import ImageFilter, SearchHit
 from app.repositories.image_repository import ImageRepository
 
 LOGGER: Final = logging.getLogger(__name__)
@@ -45,24 +46,68 @@ class SearchService:
         self._model = model
         self._device = device
 
-    async def search(self, query: str, limit: int) -> list[SearchHit]:
+    async def search(
+        self,
+        query: str,
+        limit: int,
+        image_filter: ImageFilter | None = None,
+    ) -> list[SearchHit]:
         """Rank images by similarity to a natural-language query.
 
         Args:
             query: Free-text description; already trimmed and length-checked by
                 the request schema.
             limit: Maximum hits to return.
+            image_filter: Restricts the candidate set before ranking, so
+                "the best 20 matches in the test split" means exactly that.
 
         Returns:
             Hits ordered by decreasing cosine similarity, possibly empty if the
-            index itself is empty.
+            index is empty or nothing survives the filter.
         """
         vector = await anyio.to_thread.run_sync(self._encode_query, query)
         hits = await anyio.to_thread.run_sync(
-            partial(self._repository.search_by_vector, vector, limit)
+            partial(self._repository.search_by_vector, vector, limit, image_filter)
         )
         LOGGER.debug("Query %r returned %d hit(s)", query, len(hits))
         return hits
+
+    async def search_by_image(
+        self,
+        image_id: str,
+        limit: int,
+        image_filter: ImageFilter | None = None,
+    ) -> list[SearchHit]:
+        """Rank images by similarity to another image in the corpus.
+
+        The cheapest operation this API offers: the query image's embedding was
+        computed during ingestion, so this runs **no inference at all** — just a
+        keyed read and the same brute-force scan a text search ends with.
+
+        Args:
+            image_id: The image to find neighbours of.
+            limit: Maximum hits to return.
+            image_filter: Restricts the candidate set before ranking.
+
+        Returns:
+            Hits ordered by decreasing similarity, **excluding the query image
+            itself**. Returning it would waste a result slot on the trivially
+            perfect match; one extra candidate is requested so the caller still
+            gets the number of neighbours it asked for.
+
+        Raises:
+            ImageNotFoundError: If no row carries that id.
+        """
+        vector = await anyio.to_thread.run_sync(self._repository.get_vector_by_id, image_id)
+        if vector is None:
+            raise ImageNotFoundError(image_id)
+
+        hits = await anyio.to_thread.run_sync(
+            partial(self._repository.search_by_vector, vector, limit + 1, image_filter)
+        )
+        neighbours = [hit for hit in hits if hit.image.id != image_id][:limit]
+        LOGGER.debug("Image %r returned %d neighbour(s)", image_id, len(neighbours))
+        return neighbours
 
     def _encode_query(self, query: str) -> NDArray[np.float32]:
         """Project a text query into CLIP's shared image/text space.

@@ -1,8 +1,8 @@
 # Flickr8k Explorer
 
-**A local, offline visualization and semantic-search tool for the Flickr8k image-captioning
-dataset — CLIP retrieval, caption inspection, and corpus statistics, running entirely on
-one machine.**
+**A local, offline visualization and exploration tool for the Flickr8k image-captioning
+dataset — an interactive map of its CLIP embedding space, semantic search, filtering,
+caption inspection and subset export, running entirely on one machine.**
 
 ---
 
@@ -22,10 +22,17 @@ about a corpus tedious to answer:
 - *Where does CLIP's notion of similarity diverge from the human annotation?* — the tool
   surfaces the ranked similarity next to the captions, so the two can be compared directly.
 
-The tool is a browsing and probing surface for exactly that: paginated gallery, per-image
-caption inspection, corpus counts, and natural-language semantic search over a pre-built
-CLIP index — with no cloud service, no external database, and no network access after the
-one-time ingestion step.
+- *Is my `test` split drawn from the same distribution as `train`, or does it sit in its
+  own corner of the embedding space?* — a question that is a glance at a coloured scatter
+  plot and an afternoon of scripting otherwise.
+- *Which subset do I actually want to train on, and how do I get it out of here?* — a
+  region drawn on the map or a filter applied to the grid, exported as a manifest.
+
+The tool is a browsing and probing surface for exactly that: an interactive projection of
+the whole corpus, natural-language semantic search over a pre-built CLIP index, per-image
+caption inspection, split and caption-text filters that apply to all of it, and CSV/JSONL
+export of whatever you narrowed it down to — with no cloud service, no external database,
+and no network access after the one-time ingestion step.
 
 ### What it does today
 
@@ -34,7 +41,22 @@ one-time ingestion step.
 | **Gallery browsing** | Paginated grid over the full corpus, incremental "Load more" |
 | **Image inspector** | Full-size image with all of its reference captions |
 | **Semantic search** | Free-text query → CLIP-ranked images, with similarity scores |
+| **Embedding map** | Interactive 2-D projection (PCA or t-SNE) of all 8 000 CLIP vectors — pan, zoom, hover for a preview, click to inspect, shift-drag to select a region |
+| **Search by example** | Any image becomes the query. Costs **no inference**: its embedding is already in the index |
+| **Data-quality findings** | Near-duplicates, near-duplicates that straddle a split boundary, and images their own captions fail to retrieve — each reachable as a filter, so it composes with everything else |
+| **Filtering** | By split and by literal caption text, applied to the grid, the ranking *and* the map — and applied **before** ranking, so "top 20 in `test`" means exactly that |
+| **Export** | The current view, a search ranking (with scores), or a region selected on the map → CSV or JSONL manifest |
 | **Corpus statistics** | Total image count and per-split (train/val/test) breakdown |
+
+The map is what makes the browsing features worth having: a filter or a query stops being
+a shorter list and becomes a *region*, so you can see where in the corpus your subset
+actually lives.
+
+**On the shipped corpus the quality pass finds things.** 52 near-duplicate pairs covering
+63 images, including one pair of byte-identical JPEGs filed under two ids with two
+different caption sets — and **22 of those pairs straddle a split boundary**, which means
+an evaluation on those test images is measuring memorisation. Corpus-wide, its own captions
+retrieve their image at R@1 29.8% / R@5 53.3% / R@10 63.3% under this CLIP checkpoint.
 
 See [Scope and honest status](#scope-and-honest-status) for what is deliberately *not*
 built.
@@ -55,21 +77,42 @@ what the pipeline produced.
   │ scripts/ingest.py         │                  │ React 19 + Vite + TS       │
   │                           │                  │ Tailwind v4 + Shadcn UI    │
   │  HF datasets              │                  │ TanStack Query             │
-  │   └ jxie/flickr8k         │                  └─────────────┬──────────────┘
-  │  → write JPEGs            │                       HTTP / JSON, :5173→:8000
-  │  → CLIP ViT-B/32 encode   │                  ┌─────────────▼──────────────┐
-  │    (CPU, 512-d, batched)  │                  │ FastAPI (Uvicorn, :8000)   │
-  │  → write vectors+captions │                  │ routes → services → repos  │
-  └────────────┬──────────────┘                  │  • CLIP text encoder,      │
-               │                                 │    loaded once at startup  │
-               ▼                                 │  • LanceDB handle, opened  │
-     data/images/  data/lancedb/ ◄───────────────┤    once at startup         │
-     (JPEGs)       (vectors + metadata)          └────────────────────────────┘
+  │   └ jxie/flickr8k         │                  │ hand-rolled canvas scatter │
+  │  → write JPEGs            │                  └─────────────┬──────────────┘
+  │  → CLIP ViT-B/32 encode   │                       HTTP / JSON, :5173→:8000
+  │    (CPU, 512-d, batched)  │                  ┌─────────────▼──────────────┐
+  │  → write vectors+captions │                  │ FastAPI (Uvicorn, :8000)   │
+  └────────────┬──────────────┘                  │ routes → services → repos  │
+               │                                 │  • CLIP text encoder,      │
+  ┌────────────▼──────────────┐                  │    loaded once at startup  │
+  │ scripts/project.py        │                  │  • LanceDB handle, opened  │
+  │  → PCA (numpy SVD) or     │                  │    once at startup         │
+  │    t-SNE → 2-D coords     │                  │  • projection, read once   │
+  ├───────────────────────────┤                  │  • analysis,   read once   │
+  │ scripts/analyze.py        │                  └─────────────▲──────────────┘
+  │  → nearest neighbours     │                                │
+  │  → duplicate pairs        │                                │
+  │  → caption retrieval R@k  │                                │
+  └────────────┬──────────────┘                                │
+               │                                               │
+               ▼                                               │
+   data/images/ data/lancedb/ projection.json  analysis.json ──┘
+   (JPEGs)      (vectors)     (id → x, y)      (findings)
 ```
 
-**Only the user's query string is embedded at request time** — a single short forward pass,
-tens of milliseconds on CPU. Text and images land in the same 512-dimensional CLIP space,
-so a text query is ranked against image vectors by cosine similarity directly.
+The projection and the analysis are **separate offline steps, not part of ingestion**, for
+the same reason: each is a property of the corpus *as a whole* — a point's position depends
+on every other point, and so does its nearest neighbour — while ingestion is incremental
+and resumable, so values computed mid-run would be silently wrong once more rows landed.
+Keeping them separate also means recomputing costs seconds rather than a re-embed. Both
+artefacts are **optional**: without them the map view and the quality filters are absent
+and everything else serves normally.
+
+**Almost nothing is embedded at request time.** A text query costs one short forward pass,
+tens of milliseconds on CPU. Search *by example* costs nothing at all — that image's vector
+was computed during ingestion, so finding its neighbours is a keyed read and a scan. Text
+and images land in the same 512-dimensional CLIP space, so either kind of query is ranked
+against image vectors by cosine similarity directly.
 
 ### Tech stack
 
@@ -77,12 +120,51 @@ so a text query is ranked against image vectors by cosine similarity directly.
 |---|---|---|
 | **Backend** | Python 3.12, FastAPI, Pydantic v2, Uvicorn | Async I/O, typed request/response models, OpenAPI for free at `/docs` |
 | **Inference** | `sentence-transformers` `clip-ViT-B-32`, CPU-only `torch` | Shared 512-d image/text embedding space; runs locally with no paid API and no GPU |
-| **Vector store** | **LanceDB**, embedded | Zero-setup: it is a *directory*, not a service. No Docker, no daemon, no port. Its columnar Lance format keeps captions and metadata in the same table as the vectors, so one query returns everything a result card needs |
+| **Vector store** | **LanceDB**, embedded | Zero-setup: it is a *directory*, not a service — no daemon, no port, nothing to provision alongside the app. Its columnar Lance format keeps captions and metadata in the same table as the vectors, so one query returns everything a result card needs |
 | **Frontend** | React 19, TypeScript (strict), Vite, Tailwind CSS v4, Shadcn UI, TanStack Query | Server state (caching, pagination, retries) owned by the query layer; components stay render-only |
+| **Analysis** | `numpy` matrix products over the stored vectors | The whole 8 000-by-8 000 similarity matrix is one chunked matmul, under a second. Only the caption half needs the model, which is why it is separately skippable |
+| **Projection** | `numpy.linalg.svd` for PCA; `scikit-learn` for optional t-SNE | PCA in four visible lines keeps the centring, the sign convention and the explained-variance ratio in our own code, where the last of those is the number the view is honest about |
+| **Scatter plot** | Hand-rolled 2-D canvas, no plotting library | 8 000 dots redraw in single-digit milliseconds; a WebGL library would be a large dependency for scale this project does not have, and would fight the two behaviours that matter — dimming filtered-out points and rectangle-selecting for export |
 | **Quality** | Ruff, mypy `--strict`, ESLint, Prettier, `tsc -b` | Enforced across `backend/` and `scripts/` |
 
 The full engineering contract — layering rules, coding standards, and the constraints that
 shaped these choices — is in [`CLAUDE.md`](./CLAUDE.md).
+
+---
+
+## Running it
+
+Two paths. **Docker is the one to use if you just want to see it work**; the native path
+is for developing on it.
+
+### With Docker — two commands
+
+```bash
+docker compose run --rm setup   # once: download, embed, project. ~15 min, ~3 GB
+docker compose up               # then open http://localhost:8000
+```
+
+One container serves the API and the compiled frontend on a single port, so there is no
+Node to install, no Python version to match, and no CORS hop. The corpus, the LanceDB
+table and the Hugging Face cache land in `./data` on the host, so they survive a
+rebuild.
+
+Add `--limit 100` to the setup command for a two-minute end-to-end check before
+committing to the full run.
+
+Two things worth knowing: the image is **~2.4 GB** (CPU `torch` alone unpacks to 706 MB),
+and the setup step is the same CPU-bound embedding pass it is natively — the container
+removes the *setup* friction, not the arithmetic. If the `api` container exits saying the
+data directory is empty, you have not run the setup profile yet.
+
+The `torch==2.2.2` and `lancedb==0.25.3` pins have Linux wheels for both `x86_64` and
+`aarch64`, so the same `requirements.txt` builds natively on an Intel or an Apple Silicon
+host — no emulation, and no container-specific dependency fork.
+
+### Natively
+
+Everything below — prerequisites, environment setup, and the two dev servers — describes
+the native path.
 
 ---
 
@@ -155,7 +237,47 @@ for the full list.
 > ~580 MB of CLIP weights, which dominates it; both are cached, so every later run —
 > including the full ingest after a `--limit` smoke test — skips straight to encoding.
 
-### 3. Start the backend
+### 3. Measure data quality (optional)
+
+Builds `data/analysis.json`. Skip it and everything else still works — the quality filters
+simply do not appear.
+
+```bash
+python scripts/analyze.py --no-captions   # duplicates and split leakage. ~4 s
+python scripts/analyze.py                 # adds caption retrieval. ~9 min
+```
+
+The vector arithmetic is free: the full 8 000-by-8 000 similarity matrix takes under a
+second. What costs is re-encoding all 40 000 captions to measure how well they retrieve
+their own images — 75 captions/s on this CPU. `--no-captions` gives you the duplicate and
+leakage findings without it; the `weak-captions` filter and the R@k figures then stay
+hidden rather than being shown as zeros.
+
+`docker compose run --rm setup` runs the fast half. Set `ANALYZE_CAPTIONS=1` on it for the
+whole thing.
+
+### 4. Project the embeddings (one-time, seconds)
+
+Builds `data/projection.json`, the 2-D coordinates the map view reads. Skip it and
+everything else still works — the map tab simply does not appear.
+
+```bash
+python scripts/project.py                 # PCA. ~0.7 s for 8 000 vectors
+python scripts/project.py --method tsne   # t-SNE. ~1-3 min on this CPU
+```
+
+**Which to use.** PCA is linear, deterministic, and reports how much variance its two axes
+actually capture — on Flickr8k that is **8.6% + 5.8% = 14.4%**, which is low, and the UI
+says so under the plot. Read it for broad structure, not for clusters. t-SNE separates
+groups far more legibly by preserving local neighbourhoods, at the cost of any global
+meaning: in a t-SNE plot neither the distance between clusters nor their size is
+interpretable.
+
+Re-run with `--force` after any ingest that changed the corpus (`docker/setup.sh` does
+this automatically). Without `--force` the script keeps an existing file whose method and
+row count already match.
+
+### 5. Start the backend
 
 ```bash
 source backend/.venv/bin/activate          # if not already active
@@ -169,7 +291,7 @@ The process **refuses to start** if `data/images/` or the LanceDB table is missi
 error naming `scripts/ingest.py`. That is intentional: a server that serves empty pages is
 harder to diagnose than one that will not boot.
 
-### 4. Start the frontend
+### 6. Start the frontend
 
 In a second terminal:
 
@@ -203,8 +325,14 @@ default — **no configuration is required to run**.
 | `GET` | `/api/dataset/stats` | Total image count and per-split breakdown |
 | `GET` | `/api/dataset?offset=&limit=` | Paginated image summaries (`limit` ≤ 200, default 50) |
 | `GET` | `/api/dataset/{id}` | One image with all reference captions; `404` if absent |
-| `POST` | `/api/search` | Text→image CLIP search; body `{"query": str, "limit": int}` |
+| `POST` | `/api/search` | CLIP search by text **or** by example image; body carries exactly one of `query` / `image_id` |
+| `GET` | `/api/projection` | Every image's 2-D position, its split, and whether it matches the filter |
+| `POST` | `/api/export` | CSV or JSONL manifest of a selection, a ranking, or the filtered slice |
 | `GET` | `/images/{file_name}` | Original JPEGs, served by `StaticFiles` |
+
+Every listing endpoint accepts the same three filter parameters: `split` (repeatable),
+`caption_contains`, and `quality_flag` (`near-duplicate`, `cross-split-duplicate` or
+`weak-captions`).
 
 Contract details and the reasoning behind each decision: [`docs/api.md`](./docs/api.md).
 Frontend structure and decisions: [`docs/frontend.md`](./docs/frontend.md).
@@ -251,7 +379,8 @@ table scan or a query encode cannot stall the event loop.
 
 **LanceDB over a vector-DB server.** For a single-user local tool, a Pinecone/Weaviate/
 Qdrant deployment is infrastructure with no payoff. LanceDB is embedded and file-backed —
-`data/lancedb/` is a directory — so the reviewer runs two commands, not a container stack.
+`data/lancedb/` is a directory, not a service — so nothing has to be provisioned, and the
+container that does exist is a convenience rather than a dependency.
 Because its columnar format stores captions and metadata alongside the vectors, one query
 returns a fully renderable result; there is no second lookup to join metadata back on.
 
@@ -284,36 +413,77 @@ rather than wildcarding, with credentials off.
 
 ## Scope and honest status
 
-**Automated:** 30 pytest cases in `backend/tests/test_api.py` cover the HTTP contract —
-stats, pagination windows and bounds, caption retrieval, `404`/`422` handling, search
-ranking, payload validation, and the `normalize_embeddings` invariant that silently skews
-every ranking if it is ever dropped. They drive the real lifespan, wiring, services,
-repository mapping and serialization; only the LanceDB connection and the CLIP encoder are
-replaced by in-memory doubles, so the suite needs no dataset and finishes in about half a
-second. `ruff check`, `ruff format --check`, `mypy --strict`, `npm run lint`,
-`npm run typecheck` and `npm run build` all pass.
+**Automated:** 97 pytest cases in `backend/tests/test_api.py` cover the HTTP contract —
+stats, pagination windows and bounds, caption retrieval, `404`/`422` handling, search by
+text and by example, filtering including the quality flags, export in both formats, the
+projection endpoint with and without an artefact, payload validation, and the
+`normalize_embeddings` invariant that silently skews every ranking if it is ever dropped.
+They drive the real lifespan, wiring, services, repository mapping and serialization; only
+the LanceDB connection and the CLIP encoder are replaced by in-memory doubles, so the
+suite needs no dataset and finishes in about two seconds. `ruff check`,
+`ruff format --check`, `mypy --strict`, `npm run lint`, `npm run typecheck` and
+`npm run build` all pass.
+
+Four invariants are worth calling out because they fail *silently* rather than loudly, and
+each has a test whose only job is to catch that:
+
+- **Search pre-filters.** With a post-filter, asking for the top 20 inside one split would
+  return the survivors of the global top 20 — usually fewer than 20, with the tail of the
+  ranking missing.
+- **Caption-filter wildcards are literal.** Unescaped, a typed `%` matches all 8 000 rows.
+- **A quality flag with no analysis matches nothing**, rather than being ignored. Silently
+  dropping it would show the whole corpus under a heading claiming to list duplicates.
+- **Search by example runs no inference.** The test asserts the encoder is never called;
+  if that ever regressed it would show up only as latency.
+
+The in-memory LanceDB double **parses and evaluates** filter expressions rather than
+recording and ignoring them, and raises on any clause shape it does not model — otherwise
+every filtering test above would be a test of nothing.
 
 **Manual**, per [`docs/api.md`](./docs/api.md) and [`docs/frontend.md`](./docs/frontend.md):
-endpoints were exercised against a live server on a real index (including path-traversal
-rejection and CORS preflight, which sit in middleware the test client bypasses), and the UI
-was driven in headless Chrome.
+endpoints were exercised against a live server on the real 8 000-image index (including
+path-traversal rejection and CORS preflight, which sit in middleware the test client
+bypasses), and the UI was driven in headless Chrome over the Chrome DevTools Protocol —
+grid, filters, the quality flags, the map's render, pan/zoom, hover preview, rectangle
+selection, search highlighting, the inspector's data-quality panel, search by example, and
+both export formats.
+
+**Deliberate design limits, stated because they are easy to misread:**
+
+- **The 2-D map shows 14.4% of the variance.** Two PCA components of a 512-d CLIP space
+  cannot show more. The figure is printed under the plot rather than buried here.
+- **The text query is not plotted on the map.** Projecting the query's embedding onto axes
+  fitted to *image* vectors would place it far outside the cloud — CLIP's modality gap puts
+  the two in different regions — and invite a conclusion about retrieval that the picture
+  does not support. The images it retrieved are highlighted instead.
+- **Selection is a rectangle, not a freehand lasso.** Roughly a third of the code for
+  nearly all of the usefulness on a cloud this diffuse.
+- **CSV flattens captions into five fixed columns.** That is the full width of Flickr8k's
+  schema, and `caption_count` travels beside them so truncation would be visible. JSONL is
+  the lossless format.
+- **"Weak captions" is the worst 2.5% of the corpus, not a rank threshold.** A cutoff like
+  "rank worse than 100" means something different in a corpus of 8 000 than in one of
+  80 000; a fraction gives a review queue of predictable size either way.
+- **Duplicate detection is embedding-based, at cosine 0.95.** It finds re-shoots and crops
+  as well as exact repeats, which is the intent — but it is a judgement call with a
+  threshold, not a checksum. The inspector puts the pair one click apart so the call stays
+  with the reader.
 
 **Not built, and knowingly so:**
 
 - **No test coverage below the API boundary or in the browser.** The repository is exercised
   only through an in-memory double, so nothing automated asserts that our assumptions about
   LanceDB's real query builder still hold; there is no frontend test suite (no Vitest, no
-  e2e) at all. Those are the next two gaps I would close.
-- **Image→image search** is designed for (search is a `POST` with a body precisely so the
-  request can grow a query-image field) but not implemented.
+  e2e) at all. The pure viewport maths in `scatter-viewport.ts` was extracted to be unit
+  -testable and still has no unit tests. Those are the next gaps I would close.
 - **Caption-level statistics** — length distributions, vocabulary, token frequencies — are
-  not implemented. Statistics today are corpus counts and the per-split breakdown.
-- **No filtering.** `split` is stored, returned and shown on every card, but neither the
-  gallery nor search can be narrowed to one split.
+  not implemented. Statistics today are corpus counts, retrieval recall and the
+  duplicate findings.
 - **No URL state**, and browse navigation is "Load more" only — no offset jump and no
-  virtualisation. A query or an image is therefore not bookmarkable or shareable, and
-  reaching the tail of the corpus takes many clicks.
+  virtualisation. A query, a filter, a map viewport or an image is therefore not
+  bookmarkable or shareable, and reaching the tail of the corpus takes many clicks.
 - **Responsive layout below `sm`** is unverified; the app has been viewed at desktop widths.
+  The map in particular assumes a pointer — there is no touch pinch-zoom.
 
 ---
 

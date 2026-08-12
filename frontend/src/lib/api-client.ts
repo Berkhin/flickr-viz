@@ -5,12 +5,30 @@
  * component or hook constructs a URL or reads a `Response` itself.
  */
 
-import type { DatasetStats, ImageDetail, ImagePage, SearchResponse } from '@/types/api'
+import {
+  appendFilterParams,
+  filterRequestFields,
+  type ImageFilter,
+} from '@/features/filters/image-filter'
+import type {
+  DatasetStats,
+  ExportFormat,
+  ImagePage,
+  InspectedImage,
+  Projection,
+  SearchResponse,
+} from '@/types/api'
 
 /**
- * Where the API lives. Absolute rather than relative because the app is served
- * by Vite on :5173 while the API listens on :8000 — the two origins the
+ * Where the API lives. Absolute by default because in development the app is
+ * served by Vite on :5173 while the API listens on :8000 — the two origins the
  * backend's CORS policy already whitelists, so no dev proxy is needed.
+ *
+ * An **empty string is meaningful, not missing**: it makes every URL below
+ * root-relative, i.e. same-origin. That is the container build's configuration,
+ * where one FastAPI process serves both this bundle and the API on one port.
+ * Hence `??` and not `||` — the latter would treat `''` as unset and send the
+ * containerised client back to :8000, where nothing is listening.
  */
 export const API_BASE_URL: string = import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:8000'
 
@@ -121,6 +139,24 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 /**
+ * Issue a request whose body is a file rather than JSON.
+ *
+ * Separate from {@link request} because only the *success* path differs: an
+ * error still arrives as a JSON problem document, so failures are decoded the
+ * same way and surface as the same {@link ApiError}.
+ */
+async function requestBlob(path: string, init?: RequestInit): Promise<Blob> {
+  const response = await send(`${API_BASE_URL}${API_PREFIX}${path}`, init)
+
+  if (!response.ok) {
+    const body: unknown = await response.json().catch(() => null)
+    throw new ApiError(response.status, extractDetail(body, response.statusText))
+  }
+
+  return await response.blob()
+}
+
+/**
  * Turn a backend `image_url` into something an `<img src>` can load.
  *
  * The API returns image URLs root-relative (`/images/foo.jpg`) on purpose, so
@@ -136,33 +172,109 @@ export function fetchDatasetStats(signal?: AbortSignal): Promise<DatasetStats> {
   return request<DatasetStats>('/dataset/stats', { signal })
 }
 
-/** Fetch one page of image summaries. */
+/** Fetch one page of image summaries, optionally narrowed by a filter. */
 export function fetchImagePage(
-  params: { offset: number; limit: number },
+  params: { offset: number; limit: number; filter: ImageFilter },
   signal?: AbortSignal,
 ): Promise<ImagePage> {
   const search = new URLSearchParams({
     offset: String(params.offset),
     limit: String(params.limit),
   })
+  appendFilterParams(search, params.filter)
   return request<ImagePage>(`/dataset?${search.toString()}`, { signal })
 }
 
-/** Fetch a single image with all of its reference captions. */
-export function fetchImageDetail(imageId: string, signal?: AbortSignal): Promise<ImageDetail> {
-  return request<ImageDetail>(`/dataset/${encodeURIComponent(imageId)}`, { signal })
+/**
+ * Fetch the whole embedding map.
+ *
+ * Unpaged by design — a scatter plot with a page missing is not a smaller plot,
+ * it is a misleading one. The filter travels along so the backend can mark
+ * which points match; non-matching points still come back, to be dimmed.
+ *
+ * @throws ApiError with status 404 when no projection has been computed.
+ */
+export function fetchProjection(
+  params: { filter: ImageFilter },
+  signal?: AbortSignal,
+): Promise<Projection> {
+  const search = new URLSearchParams()
+  appendFilterParams(search, params.filter)
+  const query = search.toString()
+  return request<Projection>(`/projection${query === '' ? '' : `?${query}`}`, { signal })
 }
 
-/** Rank images by CLIP similarity to a natural-language query. */
+/** Fetch one image with its captions and, when computed, its quality measurements. */
+export function fetchImageDetail(imageId: string, signal?: AbortSignal): Promise<InspectedImage> {
+  return request<InspectedImage>(`/dataset/${encodeURIComponent(imageId)}`, { signal })
+}
+
+/**
+ * What a search is ranking against.
+ *
+ * A union rather than two nullable fields, because the backend requires exactly
+ * one and a shape that cannot express "both" or "neither" is a shape that
+ * cannot send a request the API will reject.
+ */
+export type SearchTarget = { kind: 'text'; query: string } | { kind: 'image'; imageId: string }
+
+/**
+ * Rank images by CLIP similarity to a query, or to another image.
+ *
+ * The filter travels in the body because the backend applies it *before*
+ * ranking — asking for 20 hits inside one split returns the best 20 in that
+ * split, not whatever of the global best 20 happens to be in it.
+ */
 export function searchImages(
-  params: { query: string; limit: number },
+  params: { target: SearchTarget; limit: number; filter: ImageFilter },
   signal?: AbortSignal,
 ): Promise<SearchResponse> {
+  const { target } = params
   return request<SearchResponse>('/search', {
     method: 'POST',
     // Content-Type is the only header the API's CORS policy allows.
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(params),
+    body: JSON.stringify({
+      ...(target.kind === 'text' ? { query: target.query } : { image_id: target.imageId }),
+      limit: params.limit,
+      ...filterRequestFields(params.filter),
+    }),
+    signal,
+  })
+}
+
+/**
+ * Download a manifest of the current selection.
+ *
+ * Three sources, resolved server-side in this precedence: an explicit `ids`
+ * list, then a `query` (re-ranked on the backend so the file matches a
+ * reproducible query rather than whatever the grid had loaded), then everything
+ * matching the filter.
+ */
+export function exportImages(
+  params: {
+    format: ExportFormat
+    filter: ImageFilter
+    ids?: readonly string[]
+    query?: string
+    similarToImageId?: string
+    limit?: number
+  },
+  signal?: AbortSignal,
+): Promise<Blob> {
+  const body: Record<string, unknown> = {
+    format: params.format,
+    ...filterRequestFields(params.filter),
+  }
+  if (params.ids !== undefined && params.ids.length > 0) body.ids = [...params.ids]
+  if (params.query !== undefined && params.query.length > 0) body.query = params.query
+  if (params.similarToImageId !== undefined) body.image_id = params.similarToImageId
+  if (params.limit !== undefined) body.limit = params.limit
+
+  return requestBlob('/export', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
     signal,
   })
 }

@@ -1,6 +1,6 @@
 import type { JSX } from 'react'
 
-import { Database } from 'lucide-react'
+import { AlertTriangle, Database } from 'lucide-react'
 
 import { Skeleton } from '@/components/ui/skeleton'
 
@@ -47,6 +47,36 @@ export function DatasetStatsBar(): JSX.Element | null {
           {Object.entries(data.images_by_split).map(([split, count]) => (
             <StatItem key={split} label={split} value={count} />
           ))}
+
+          {data.caption_retrieval !== null && (
+            <div
+              className="flex items-baseline gap-2"
+              title={`Fraction of the corpus's own ${data.caption_retrieval.captions.toLocaleString()} captions that rank their image first. The standard text-to-image retrieval metric, measured on this dataset with this model.`}
+            >
+              <span className="text-xs tracking-wide text-muted-foreground uppercase">
+                Caption R@1
+              </span>
+              <span className="font-mono text-sm font-medium tabular-nums">
+                {(data.caption_retrieval.recall_at_1 * 100).toFixed(1)}%
+              </span>
+            </div>
+          )}
+
+          {/* Called out rather than shown as one more count: a near-duplicate
+              spanning two splits is the one number here that should change what
+              somebody does next. */}
+          {data.cross_split_duplicate_pairs !== null && data.cross_split_duplicate_pairs > 0 && (
+            <div
+              className="flex items-center gap-2 text-destructive"
+              title="Near-duplicate pairs whose two images sit in different splits. Evaluating on those test images measures memorisation, not generalisation."
+            >
+              <AlertTriangle className="size-3.5" aria-hidden="true" />
+              <span className="text-xs tracking-wide uppercase">Split leakage</span>
+              <span className="font-mono text-sm font-medium tabular-nums">
+                {data.cross_split_duplicate_pairs.toLocaleString()} pairs
+              </span>
+            </div>
+          )}
         </>
       )}
     </div>

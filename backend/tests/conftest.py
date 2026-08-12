@@ -19,15 +19,22 @@ instead would leave most of that untested.
 **What this trades away.** :class:`FakeTable` is a hand-written approximation of
 LanceDB, so it cannot catch a divergence between our assumptions and the real
 store: it does not enforce vector dimensionality (the fixtures use 4-d vectors
-for legibility where production uses 512), does not validate filter expressions
-the way DataFusion would, and reproduces the observed scan-order and
-``_distance`` semantics of lancedb 0.25.3 rather than guaranteeing them. Those
-properties are verified against the real store manually — see the verification
-notes in ``docs/api.md``.
+for legibility where production uses 512), and it reproduces the observed
+scan-order and ``_distance`` semantics of lancedb 0.25.3 rather than
+guaranteeing them. Those properties are verified against the real store
+manually — see the verification notes in ``docs/api.md``.
+
+Filter expressions are **parsed and evaluated** here rather than recorded and
+ignored, because a double that accepts any predicate would turn every filtering
+test into a test of nothing. What it evaluates is still a re-implementation, not
+DataFusion: it recognises exactly the clause shapes the repository emits and
+raises on anything else, so the day the repository learns a new one, the suite
+says so instead of quietly passing.
 """
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Iterator
 from pathlib import Path
@@ -64,8 +71,57 @@ _QUERY_VECTORS: Final[dict[str, list[float]]] = {
 #: fixture image, so an unknown query still ranks deterministically.
 _DEFAULT_QUERY_VECTOR: Final = [0.5, 0.5, 0.5, 0.5]
 
-#: Matches the one filter expression the repository ever builds.
+#: The three clause shapes ``_build_filter_expression`` can emit, plus the
+#: id-equality lookup. Anything else must raise rather than be ignored — a
+#: double that shrugs at a filter it does not understand turns every filtering
+#: test into a test of nothing.
 _ID_FILTER_PATTERN: Final = re.compile(r"^id = '(?P<value>.*)'$")
+#: ``split IN (...)`` narrows the corpus; ``id IN (...)`` fetches an explicit
+#: selection for export. Same shape, so one pattern captures the column.
+_MEMBERSHIP_FILTER_PATTERN: Final = re.compile(r"^(?P<column>id|split) IN \((?P<literals>.*)\)$")
+_CAPTION_FILTER_PATTERN: Final = re.compile(
+    r"^LOWER\(array_to_string\(captions, ' '\)\) LIKE '%(?P<needle>.*)%' ESCAPE '\\'$"
+)
+
+#: Pulls the individual quoted values out of an ``IN`` list.
+_SQL_LITERAL_PATTERN: Final = re.compile(r"'((?:[^']|'')*)'")
+
+#: The predicate an empty id restriction compiles to. Modelled explicitly so
+#: that "this filter is unsatisfiable" stays distinguishable from "this double
+#: does not understand the filter".
+_MATCH_NOTHING_CLAUSE: Final = "false"
+
+#: Clauses are joined with this. Splitting on it is safe rather than merely
+#: convenient: the repository lowercases the caption needle before embedding it,
+#: so no user-supplied text can ever contain the uppercase separator.
+_CLAUSE_SEPARATOR: Final = " AND "
+
+
+def _unquote(literal: str) -> str:
+    """Undo the repository's quote-doubling for one SQL string literal."""
+    return literal.replace("''", "'")
+
+
+def _unescape_like(pattern: str) -> str:
+    r"""Undo ``_escape_like_pattern``, recovering the literal the user typed.
+
+    Args:
+        pattern: The body of a ``LIKE`` pattern, escaped with ``\``.
+
+    Returns:
+        The plain substring to test for.
+    """
+    result: list[str] = []
+    index = 0
+    while index < len(pattern):
+        character = pattern[index]
+        if character == "\\" and index + 1 < len(pattern):
+            result.append(pattern[index + 1])
+            index += 2
+            continue
+        result.append(character)
+        index += 1
+    return "".join(result)
 
 
 def _cosine_distance(left: NDArray[np.float32], right: NDArray[np.float32]) -> float:
@@ -82,6 +138,50 @@ def _cosine_distance(left: NDArray[np.float32], right: NDArray[np.float32]) -> f
     if denominator == 0.0:
         return 1.0
     return 1.0 - float(np.dot(left, right) / denominator)
+
+
+def _matches_clause(row: dict[str, Any], clause: str) -> bool:
+    """Evaluate one filter clause against a row.
+
+    Each branch mirrors a shape ``_build_filter_expression`` (or the id lookup)
+    produces. Unquoting and un-escaping happen here rather than being assumed
+    away, so a test can assert that a value containing a quote or a ``%`` is
+    neutralised rather than injected.
+
+    Args:
+        row: Candidate row.
+        clause: A single predicate, already split off the conjunction.
+
+    Returns:
+        Whether the row satisfies this clause.
+
+    Raises:
+        AssertionError: If the clause is not one this double can model. Failing
+            loudly is the point: silently passing an unmodelled filter would
+            make the filtering tests assert nothing.
+    """
+    if clause == _MATCH_NOTHING_CLAUSE:
+        return False
+
+    id_match = _ID_FILTER_PATTERN.match(clause)
+    if id_match is not None:
+        return bool(row["id"] == _unquote(id_match.group("value")))
+
+    membership_match = _MEMBERSHIP_FILTER_PATTERN.match(clause)
+    if membership_match is not None:
+        wanted = {
+            _unquote(literal)
+            for literal in _SQL_LITERAL_PATTERN.findall(membership_match.group("literals"))
+        }
+        return bool(row[membership_match.group("column")] in wanted)
+
+    caption_match = _CAPTION_FILTER_PATTERN.match(clause)
+    if caption_match is not None:
+        needle = _unescape_like(caption_match.group("needle"))
+        haystack = " ".join(row["captions"]).lower()
+        return needle in haystack
+
+    raise AssertionError(f"FakeTable cannot evaluate filter clause {clause!r}")
 
 
 class FakeQuery:
@@ -104,6 +204,7 @@ class FakeQuery:
         self._rows = rows
         self._vector = vector
         self._where: str | None = None
+        self._prefilter: bool | None = None
         self._columns: list[str] | None = None
         self._offset = 0
         self._limit: int | None = None
@@ -114,9 +215,18 @@ class FakeQuery:
             raise AssertionError(f"Unexpected metric {name!r}; the index is cosine-only")
         return self
 
-    def where(self, expression: str) -> FakeQuery:
-        """Apply a filter expression."""
+    def where(self, expression: str, prefilter: bool = True) -> FakeQuery:
+        """Apply a filter expression.
+
+        Args:
+            expression: Predicate built by the repository.
+            prefilter: Whether the store applies the filter before the vector
+                search rather than after it. Recorded so :meth:`_resolve` can
+                assert the repository never asks for the post-filter behaviour,
+                which would silently return fewer hits than requested.
+        """
         self._where = expression
+        self._prefilter = prefilter
         return self
 
     def select(self, columns: list[str]) -> FakeQuery:
@@ -148,6 +258,11 @@ class FakeQuery:
         """Apply filtering, scoring, ordering and windowing in LanceDB's order."""
         rows = self._rows
         if self._where is not None:
+            if self._vector is not None and not self._prefilter:
+                raise AssertionError(
+                    "A filtered vector search must pre-filter; post-filtering would "
+                    "truncate the ranking to whatever survives the global top-k"
+                )
             rows = [row for row in rows if self._matches(row, self._where)]
         if self._vector is not None:
             scored = [(row, _cosine_distance(self._vector, row["vector"])) for row in rows]
@@ -161,26 +276,16 @@ class FakeQuery:
 
     @staticmethod
     def _matches(row: dict[str, Any], expression: str) -> bool:
-        """Evaluate the only filter shape the repository emits.
-
-        Also undoes the repository's quote-doubling, so a test can assert that
-        an id containing a quote is escaped rather than injected.
+        """Evaluate a conjunction of the clause shapes the repository emits.
 
         Args:
             row: Candidate row.
             expression: Filter expression built by the repository.
 
         Returns:
-            Whether the row satisfies the filter.
-
-        Raises:
-            AssertionError: If the expression is not an id equality filter —
-                this double must never silently ignore a filter it cannot model.
+            Whether the row satisfies every clause.
         """
-        match = _ID_FILTER_PATTERN.match(expression)
-        if match is None:
-            raise AssertionError(f"FakeTable cannot evaluate filter {expression!r}")
-        return bool(row["id"] == match.group("value").replace("''", "'"))
+        return all(_matches_clause(row, clause) for clause in expression.split(_CLAUSE_SEPARATOR))
 
     def _project(self, row: dict[str, Any]) -> dict[str, Any]:
         """Return only the selected columns, mirroring a real projection."""
@@ -201,9 +306,23 @@ class FakeTable:
         """
         self._rows = rows
 
-    def count_rows(self) -> int:
-        """Return the row count, as ``Table.count_rows`` does."""
-        return len(self._rows)
+    def count_rows(self, filter: str | None = None) -> int:
+        """Return the row count, optionally restricted by a filter expression.
+
+        The parameter shadows the builtin because the real
+        ``Table.count_rows(filter=...)`` names it that way and the repository
+        passes it by keyword; renaming it here would let a signature mismatch
+        pass unnoticed.
+
+        Args:
+            filter: Predicate to count under, or ``None`` for every row.
+
+        Returns:
+            Number of matching rows.
+        """
+        if filter is None:
+            return len(self._rows)
+        return sum(1 for row in self._rows if FakeQuery._matches(row, filter))
 
     def search(self, query: NDArray[np.float32] | None = None) -> FakeQuery:
         """Start a query; passing a vector makes it a scoring search."""
@@ -316,6 +435,130 @@ def data_dir(tmp_path: Path) -> Path:
     (tmp_path / "images").mkdir()
     (tmp_path / "lancedb").mkdir()
     return tmp_path
+
+
+#: Positions for the fixture rows, as ``scripts/project.py`` would write them.
+#: Deliberately spread across quadrants so a test can tell them apart by sign.
+PROJECTION_POSITIONS: Final[dict[str, list[float]]] = {
+    DOG_ID: [0.1, 0.2],
+    SLIDE_ID: [-0.5, 0.4],
+    CLIMB_ID: [0.9, -0.3],
+}
+
+PROJECTION_VARIANCE_RATIO: Final = [0.0857, 0.0584]
+
+
+@pytest.fixture
+def projection_document() -> dict[str, Any]:
+    """A projection artefact covering every fixture row.
+
+    Shaped exactly like the file ``scripts/project.py`` writes, so the
+    repository's parsing is exercised rather than bypassed.
+    """
+    return {
+        "method": "pca",
+        "dimensions": 2,
+        "count": len(PROJECTION_POSITIONS),
+        "explained_variance_ratio": PROJECTION_VARIANCE_RATIO,
+        "points": dict(PROJECTION_POSITIONS),
+    }
+
+
+@pytest.fixture
+def written_projection(data_dir: Path, projection_document: dict[str, Any]) -> Path:
+    """Write the projection into the data directory before the app starts.
+
+    The lifespan reads it once at startup, so this has to land on disk before
+    the client fixture enters its context — which it does, because ``client``
+    depends on this fixture through ``client_with_projection``.
+    """
+    path = data_dir / "projection.json"
+    path.write_text(json.dumps(projection_document), encoding="utf-8")
+    return path
+
+
+#: A duplicate pair inside one split and one that straddles two, so both the
+#: "near-duplicate" and the "cross-split" filters have something to select.
+ANALYSIS_NN: Final[dict[str, tuple[str, float]]] = {
+    DOG_ID: (SLIDE_ID, 0.991),
+    SLIDE_ID: (DOG_ID, 0.991),
+    CLIMB_ID: (DOG_ID, 0.962),
+}
+
+#: CLIMB's captions retrieve it worst, so it is the one the weak-captions
+#: filter should pick out of a three-row corpus.
+ANALYSIS_CAPTION_RANK: Final[dict[str, int]] = {DOG_ID: 1, SLIDE_ID: 3, CLIMB_ID: 4000}
+
+
+@pytest.fixture
+def analysis_document() -> dict[str, Any]:
+    """A data-quality artefact covering every fixture row.
+
+    Shaped exactly like the file ``scripts/analyze.py`` writes, so the
+    repository's parsing and its derived id sets are exercised rather than
+    bypassed.
+    """
+    return {
+        "corpus_size": 3,
+        "duplicate_threshold": 0.95,
+        "duplicate_pairs": [
+            {
+                "a": DOG_ID,
+                "b": SLIDE_ID,
+                "a_split": "train",
+                "b_split": "train",
+                "similarity": 0.991,
+                "cross_split": False,
+            },
+            {
+                "a": DOG_ID,
+                "b": CLIMB_ID,
+                "a_split": "train",
+                "b_split": "validation",
+                "similarity": 0.962,
+                "cross_split": True,
+            },
+        ],
+        "caption_retrieval": {"r_at_1": 0.29, "r_at_5": 0.57, "r_at_10": 0.69, "captions": 14},
+        "images": {
+            image_id: {
+                "nn_id": neighbour,
+                "nn_similarity": score,
+                "caption_rank": ANALYSIS_CAPTION_RANK[image_id],
+            }
+            for image_id, (neighbour, score) in ANALYSIS_NN.items()
+        },
+    }
+
+
+@pytest.fixture
+def written_analysis(data_dir: Path, analysis_document: dict[str, Any]) -> Path:
+    """Write the analysis into the data directory before the app starts."""
+    path = data_dir / "analysis.json"
+    path.write_text(json.dumps(analysis_document), encoding="utf-8")
+    return path
+
+
+@pytest.fixture
+def client_with_analysis(written_analysis: Path, client: TestClient) -> TestClient:
+    """A client whose application found a data-quality artefact at startup.
+
+    The plain ``client`` fixture has none, on purpose: the analysis is optional,
+    and most of the suite should keep proving the app works without it.
+    """
+    assert written_analysis.is_file()
+    return client
+
+
+@pytest.fixture
+def client_with_projection(written_projection: Path, client: TestClient) -> TestClient:
+    """A client whose application found a projection at startup.
+
+    The plain ``client`` fixture deliberately has none: the map is optional, and
+    the majority of the suite should keep proving the app works without it.
+    """
+    assert written_projection.is_file()
+    return client
 
 
 @pytest.fixture

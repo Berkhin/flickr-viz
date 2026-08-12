@@ -30,6 +30,12 @@ transformers==4.57.6   # 4.57.x still accepts torch>=2.2; transformers 5.x needs
 datasets==5.0.1
 pillow==12.3.0
 
+# --- Dimensionality reduction (offline, scripts/project.py) ---
+# Already resolved transitively via sentence-transformers; pinned as a direct
+# dependency because the projection script imports it. Used only for t-SNE —
+# PCA is plain numpy, so nothing on the serving path touches this.
+scikit-learn==1.9.0
+
 # --- Vector store (embedded, on-disk) ---
 lancedb==0.25.3
 pyarrow==25.0.0

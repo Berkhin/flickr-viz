@@ -27,7 +27,7 @@ demonstrable engineering judgment** over feature count.
 
 | Constraint | Rule |
 |---|---|
-| **Local only** | Everything runs on `localhost`. No deployment targets, no containers required to run. |
+| **Local only** | Everything runs on `localhost`. No deployment targets. Docker is a **supported but optional** run path — `docker compose up` must work, and so must the bare `uvicorn` + `vite` path, with neither becoming the only way in. |
 | **No cloud services** | No AWS/GCP/Azure, no hosted inference, no remote object storage. |
 | **No external vector DB** | LanceDB **embedded** only. No Pinecone, Weaviate, Qdrant server, Milvus, pgvector. |
 | **No paid APIs** | No OpenAI/Anthropic/Cohere/Replicate calls at runtime. All inference is local. |
@@ -59,6 +59,10 @@ The single exception: encoding a short user query string at search time (fast, ~
 - **`lancedb`** — embedded, file-backed vector database at `data/lancedb/`
 - **`torch`** — CPU build only
 - **Pillow** — image I/O and thumbnail generation
+- **`scikit-learn`** — the t-SNE implementation in `scripts/project.py`, and nothing else.
+  PCA there is plain `numpy.linalg.svd`, which keeps the centring, the sign convention
+  and the explained-variance ratio visible in our own code. Already present transitively
+  via `sentence-transformers`; declared directly because we import it.
 
 ### Frontend
 - **React 19**
