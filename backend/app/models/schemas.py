@@ -314,6 +314,13 @@ class DatasetStatsResponse(_ApiModel):
         description="Whether the data-quality artefact exists. Gates the quality filters the "
         "same way projection_available gates the map."
     )
+    max_archive_images: int = Field(
+        description="Largest ZIP the archive endpoint will build. Not a statistic — it rides "
+        "here with the two availability flags because it is the same kind of fact: something "
+        "the client must know to decide what to offer, learned in a request it already makes. "
+        "Without it the download button can only guess, and guessing low means promising a "
+        "file the server answers with 413."
+    )
     near_duplicate_images: int | None = Field(
         default=None, description="Images appearing in at least one near-duplicate pair."
     )
@@ -332,6 +339,7 @@ class DatasetStatsResponse(_ApiModel):
         *,
         projection_available: bool,
         analysis_available: bool,
+        max_archive_images: int,
     ) -> DatasetStatsResponse:
         """Map internal statistics onto their wire representation."""
         return cls(
@@ -340,6 +348,7 @@ class DatasetStatsResponse(_ApiModel):
             images_by_collection=stats.images_by_collection,
             projection_available=projection_available,
             analysis_available=analysis_available,
+            max_archive_images=max_archive_images,
             near_duplicate_images=stats.near_duplicate_images,
             cross_split_duplicate_pairs=stats.cross_split_duplicate_pairs,
             caption_retrieval=(

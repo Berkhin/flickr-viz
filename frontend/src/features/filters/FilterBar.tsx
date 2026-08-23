@@ -6,9 +6,11 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { CollectionChips } from '@/features/collections/CollectionChips'
 import { CollectionManagerDialog } from '@/features/collections/CollectionManagerDialog'
+import { MoveToCollectionMenu } from '@/features/collections/MoveToCollectionMenu'
 import { ArchiveButton } from '@/features/export/ArchiveButton'
 import { Chip } from '@/features/filters/Chip'
 import { useDebouncedValue } from '@/features/filters/useDebouncedValue'
+import { useFilteredTotal } from '@/features/gallery/useImageList'
 import {
   EMPTY_IMAGE_FILTER,
   MAX_CAPTION_FILTER_LENGTH,
@@ -91,6 +93,8 @@ export function FilterBar({ filter, onChange }: FilterBarProps): JSX.Element {
   const [captionDraft, setCaptionDraft] = useState(filter.captionContains)
   const [managerOpen, setManagerOpen] = useState(false)
   const debouncedCaption = useDebouncedValue(captionDraft.trim(), CAPTION_DEBOUNCE_MS)
+  const matching = useFilteredTotal(filter)
+  const filtered = isFilterActive(filter)
 
   useEffect(() => {
     // Guarded rather than unconditional: `filter` is a fresh object on every
@@ -161,11 +165,35 @@ export function FilterBar({ filter, onChange }: FilterBarProps): JSX.Element {
         </div>
       )}
 
-      {isFilterActive(filter) && (
-        <Button type="button" variant="ghost" size="sm" onClick={handleClear}>
-          <FilterX aria-hidden="true" />
-          Clear filters
-        </Button>
+      {filtered && (
+        <div className="flex items-center gap-2">
+          {/*
+            The set you are looking at is the set you can move, in one action.
+            The count comes from the same `total` the grid renders — the same
+            query, the same cache entry — because a control that promises a
+            different number from the one on screen is worse than none.
+
+            Shown only when a filter is active. Unfiltered, this would be a
+            one-click "move all 8 000 images", which is legal, occasionally
+            wanted, and not something to leave sitting in a toolbar aimed at
+            nobody — the same reasoning that gates the archive button.
+
+            "matching the filter", spelled out, because a search can be running
+            at the same time: the ranked view then shows twenty hits while this
+            still addresses everything the *filter* selects. The move endpoint
+            has no ranking channel, and a label reading "Move 2 014…" beside
+            twenty results would be read as being about the twenty.
+          */}
+          <MoveToCollectionMenu
+            source={{ kind: 'filter', filter }}
+            count={matching ?? 0}
+            label={`Move ${(matching ?? 0).toLocaleString()} matching the filter…`}
+          />
+          <Button type="button" variant="ghost" size="sm" onClick={handleClear}>
+            <FilterX aria-hidden="true" />
+            Clear filters
+          </Button>
+        </div>
       )}
 
       <CollectionManagerDialog

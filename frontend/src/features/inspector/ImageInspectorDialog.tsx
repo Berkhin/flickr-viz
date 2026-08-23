@@ -14,6 +14,7 @@ import {
 import { Skeleton } from '@/components/ui/skeleton'
 import { ErrorNotice } from '@/components/StatusPanel'
 import { MoveToCollectionMenu } from '@/features/collections/MoveToCollectionMenu'
+import { useCollectionLabel } from '@/features/collections/useCollectionLabel'
 import { useResetImage } from '@/features/collections/useCollectionMutations'
 import type { GalleryItem } from '@/features/gallery/gallery-item'
 import { useImageDetail } from '@/features/inspector/useImageDetail'
@@ -122,7 +123,12 @@ export function ImageInspectorDialog({
 }: ImageInspectorDialogProps): JSX.Element {
   const { data, error, status } = useImageDetail(item?.id ?? null)
   const reset = useResetImage()
+  const collectionLabel = useCollectionLabel()
   const detail = data?.image
+  // `null` while the collection list loads, or once a collection is deleted.
+  // The id stays the value every comparison and mutation below uses; only the
+  // rendered text changes, so a pending lookup cannot break the move menu.
+  const collectionName = detail === undefined ? null : collectionLabel(detail.collection)
 
   return (
     <Dialog open={item !== null} onOpenChange={(open) => !open && onClose()}>
@@ -166,14 +172,14 @@ export function ImageInspectorDialog({
                   leakage numbers: those are computed from the split, and the
                   split is still what it always was.
                 */}
-                {data.image.collection === data.image.split ? (
+                {data.image.collection === data.image.split || collectionName === null ? (
                   <Badge variant="secondary">{data.image.split}</Badge>
                 ) : (
                   <Badge
                     variant="secondary"
                     title="Dataset split → your collection. The split is unchanged."
                   >
-                    {data.image.split} → {data.image.collection}
+                    {data.image.split} → {collectionName}
                   </Badge>
                 )}
                 {item?.score !== undefined && (
@@ -192,7 +198,8 @@ export function ImageInspectorDialog({
                   Find similar
                 </Button>
                 <MoveToCollectionMenu
-                  ids={[data.image.id]}
+                  source={{ kind: 'ids', ids: [data.image.id] }}
+                  count={1}
                   currentCollectionId={data.image.collection}
                 />
                 {data.image.collection !== data.image.split && (

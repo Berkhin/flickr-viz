@@ -18,6 +18,7 @@ consumer of the API and has no fixtures or mock mode.
 | `npm run dev` | Vite dev server on a pinned port 5173 |
 | `npm run build` | `tsc -b` then a production bundle into `dist/` |
 | `npm run typecheck` | `tsc -b` alone |
+| `npm run test` / `test:watch` | Vitest |
 | `npm run lint` | ESLint (flat config) |
 | `npm run format` / `format:check` | Prettier |
 
@@ -123,16 +124,76 @@ partition, which the leakage figures are computed from, and `collection` is the 
 working one. A comment in `image-filter.ts` says so, so nobody later "cleans up" one into
 the other.
 
-**The map is the bulk-move surface.** `MoveToCollectionMenu` sits beside `ExportButton` in
-the projection's selection toolbar, scoped to the same `selectedIds` the box selection
-already derives. Re-partitioning a corpus one image at a time through the inspector is not a
-workflow anyone would use; lassoing a cluster and moving it is the point of having a map.
-The grid deliberately gained no multi-select — a larger change this already covers.
+**Three bulk-move surfaces, one control.** `MoveToCollectionMenu` takes a
+`CollectionMoveSource` — a discriminated union of `{kind: 'ids'}` and `{kind: 'filter'}`,
+mirroring `SearchTarget` for the same reason: the backend requires exactly one and a client
+shape that cannot express the invalid state cannot send the invalid request. That one
+control then serves the map's rectangle, the grid's multi-select, the inspector's single
+image, and the filter bar's "everything matching" — and the two filter-shaped surfaces never
+have to materialise thousands of ids in the browser to use it.
+
+It always states the count it will move *before* it acts, because the filter channel can
+address images that are not on screen.
+
+**"Move N matching the filter…" reads its count from the grid's own query.** `useFilteredTotal`
+is `useImageList(filter)` with everything but `pages[0].total` thrown away — the same key,
+so the same cache entry, so the same number the grid renders. A separate count endpoint would
+be a second number to keep in agreement, and the failure mode of disagreeing is a control
+that promises 200 and moves 5 000. On the map tab the grid is not mounted, so this does cost
+one 50-row page request; that is what buys the guarantee.
+
+The label spells out "matching the filter" because a search can be running at the same time:
+the ranked view then shows twenty hits while this still addresses everything the *filter*
+selects. The move endpoint has no ranking channel.
+
+It is shown only when a filter is active. Unfiltered it would be a one-click "move all
+8 000 images" sitting in a toolbar aimed at nobody — the same reasoning that gates the
+archive button on a collection being selected.
+
+**The grid has multi-select: a checkbox on hover, not a selection mode.** A mode is a state
+to enter, remember you are in, and leave; a checkbox leaves the card's primary action —
+open the inspector — exactly where it was and puts the second action next to it. It is a
+**sibling** of the card's `<button>`, never a child: nesting an interactive element inside a
+button is invalid and browsers disagree about which one a click reaches. The selection lives
+in `ImageGrid`, so the ranked search results get it too — before this, a search hit was
+something a researcher could look at and not act on. The set is stored as ids and
+intersected with `items` on render, so changing the filter drops ids that left the screen
+without a `useEffect` reacting to a prop it was already handed. The cost is that it is
+invisible until pointed at, so there is no touch affordance; the filter bar carries the bulk
+action for sets too large to click through anyway.
+
+**Collection ids are never rendered.** `useCollectionLabel` resolves an id to its display
+name and returns `null` until the collection list loads. `ImageCard` and the inspector
+render nothing rather than falling back to the id, because the fallback *looks correct*:
+a built-in's id is its split name, so `train` reads fine and a user collection renders
+`376a6824e79b41f8b0df914b0a2baaf4`. The id remains the value every comparison and mutation
+uses; only the text changes. The hook is called once per view and the name is stamped onto
+the `GalleryItem` in the mapper — one subscription to the collections query per view rather
+than one per card, which at 250 cards would re-render the whole grid on every move.
+
+**The archive button's number is the count actually in scope.** It used to sum
+`collection.size`, which ignores the caption and quality filters the endpoint honours — so
+it could promise 5 982 images and deliver 300. And `train` alone (5 999) is above the
+server's 2 000 archive ceiling, so that promise was one the server was guaranteed to answer
+with a `413`. It now reads the same filtered total the move affordance does, and disables
+itself with both numbers in the title when the scope exceeds `max_archive_images` — which
+`GET /api/dataset/stats` reports for exactly this reason, alongside the two availability
+flags. Mirroring the default as a client constant would have been wrong in the one direction
+that matters: a server configured *lower* would make the button optimistic again.
 
 **The map still colours by split, not collection.** `ProjectionPoint` carries no collection
 field. The palette has five chart slots and the map is the one view that still shows the
-corpus as the dataset actually partitions it; collection membership already reaches it
-through the `matches` flag when a collection filter is active.
+corpus as the dataset actually partitions it; collection membership only reaches it through
+the binary `matches` flag, for one filter at a time. That is a real gap rather than a
+protection — see the "colour by" proposal in the PR description.
+
+**Vitest, for the pure modules only.** Added as a dev dependency (peer range
+`vite: ^6 || ^7 || ^8`, verified against the installed Vite 8.2.1) and configured in
+`vite.config.ts` through `defineConfig` from `vitest/config` — one config file, so the `@`
+alias is defined once. `environment: 'node'`: what is under test is arithmetic over a
+`Float32Array`, and jsdom would be a dependency bought for nothing, since the canvas
+component needs a real browser rather than a simulated one to be worth testing. There is
+still no component or e2e suite; the UI verification below is scripted but manual.
 
 ## Deviations from the scaffold and the docs
 
@@ -194,7 +255,7 @@ that no file mixes concerns that fail differently:
 | File | Owns |
 |---|---|
 | `useProjection.ts` | The query (`staleTime: Infinity` — a build artefact cannot change mid-session) and the `Float32Array` the hot loops walk |
-| `scatter-viewport.ts` | Pure maths: world↔screen, hit test, box query |
+| `scatter-viewport.ts` | Pure maths: world↔screen, hit test, box query. The one unit-tested module — `scatter-viewport.test.ts` |
 | `scatter-render.ts` | Pixels — batched fills, one path per colour |
 | `scatter-palette.ts` | Reading theme colours out of CSS custom properties |
 | `ScatterCanvas.tsx` | Events and interaction state |
@@ -208,6 +269,17 @@ arithmetic — they run over thousands of points per frame — but none of them 
 If any of the three computed its own, points would draw in one place and respond to the
 cursor in another, and the symptom would be "clicking is slightly off" rather than
 anything greppable.
+
+**The box query selects by filter, not only by geometry.** `pointsInBox` takes the per-point
+`matches` array — the same flag the renderer uses to dim filtered-out points — as a
+**required** parameter, so a new caller cannot silently reintroduce geometry-only selection.
+It was geometry-only, and that fed the bulk move: measured on the live 8 000-image index with
+Weak captions active (200 matching), one shift-drag over the dense right-hand lobe selected
+**5 379** points, 98 of which actually matched. The same drag now selects 98. With no filter
+active every point matches and the behaviour is unchanged, which is what makes the fix
+additive rather than a change of meaning. The selection label names its denominator —
+"98 selected of the 200 matching the filter" — because a bare count beside a dimmed cloud of
+8 000 invites the reading that the other 5 281 went somewhere.
 
 **`useElementSize` returns a callback ref, not a `useRef` object.** The view renders a
 skeleton while the projection loads, so the measured element does not exist on first
@@ -249,10 +321,26 @@ index**:
   colour above the 0.95 threshold, and reports the image's own caption rank
 - "Find similar" switches the ranked view to that image's neighbours
 
-**Not yet covered:** no automated test suite — no Vitest, no React Testing Library, no e2e.
-The verification above was scripted but manual, and nothing guards against regression —
-`scatter-viewport.ts` was extracted as pure functions precisely so it *could* be unit
-tested, and it still has none. The `ErrorNotice` paths were not exercised against a real
+Re-verified after the Stage 1 changes, same harness, against the live index (with the
+mutable collection store pointed at a throwaway copy so the timing experiments could not
+touch real state):
+
+| Check | Before | After |
+|---|---|---|
+| Shift-drag over the dense lobe, Weak captions active (200 match) | **5 379 selected** | **98 selected of the 200 matching the filter** |
+| Grid badge for an image in a user collection | `376a6824e79b41f8b0df914b0a2baaf4` | `new test` |
+| Filter bar, that collection selected | no bulk affordance | `Move 1 matching the filter…` |
+| Grid multi-select | absent | 50 checkboxes, 3 clicked → `3 selected · Clear · Move to… · Export 3 selected` |
+| Archive button on `train` (5 999, cap 2 000) | `Download 5,999 images`, enabled, → `413` | `Download 5,999 images`, **disabled**, "above this server's archive limit of 2,000" |
+
+And directly against the API on the full corpus: a filter-driven move of the 200
+weak-caption images returned `{moved: 200}` in 0.38 s; repeating it returned
+`{moved: 0, unchanged: 200}`; `images_by_split` stayed 6 000 / 1 000 / 1 000 throughout and
+`cross_split_duplicate_pairs` stayed 22.
+
+**Not yet covered:** the only automated frontend tests are the nine Vitest cases over
+`pointsInBox`. There is no component suite (no React Testing Library) and no e2e, so nothing
+guards the wiring the table above checks by hand. The `ErrorNotice` paths were not exercised against a real
 failure (the backend never errored during the run), and the app has only been viewed at
 1600×1100 — the responsive ramp below `sm` is unverified, and the map assumes a pointer:
 there is no touch pinch-zoom. Only the light theme was exercised; the dark palette was

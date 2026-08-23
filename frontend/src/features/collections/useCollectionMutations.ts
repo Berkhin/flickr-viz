@@ -8,6 +8,7 @@ import {
   moveImagesToCollection,
   renameCollection,
   resetImageCollection,
+  type CollectionMoveSource,
 } from '@/lib/api-client'
 import { queryKeys } from '@/lib/query-keys'
 import type { Collection, CollectionMove } from '@/types/api'
@@ -15,8 +16,8 @@ import type { Collection, CollectionMove } from '@/types/api'
 /** Arguments for a rename. */
 export type RenameVariables = { collectionId: string; name: string }
 
-/** Arguments for a move. */
-export type MoveVariables = { collectionId: string; ids: readonly string[] }
+/** Arguments for a move: a destination and either an id list or a filter. */
+export type MoveVariables = { collectionId: string; source: CollectionMoveSource }
 
 /** Arguments for returning one image to its ground-truth split. */
 export type ResetVariables = { collectionId: string; imageId: string }
@@ -88,11 +89,12 @@ export function useDeleteCollection(): UseMutationResult<void, Error, string> {
   })
 }
 
-/** Move images into a collection. */
+/** Move images into a collection, by explicit id list or by filter. */
 export function useMoveImages(): UseMutationResult<CollectionMove, Error, MoveVariables> {
   const invalidate = useInvalidateAfterChange()
   return useMutation({
-    mutationFn: ({ collectionId, ids }: MoveVariables) => moveImagesToCollection(collectionId, ids),
+    mutationFn: ({ collectionId, source }: MoveVariables) =>
+      moveImagesToCollection(collectionId, source),
     onSuccess: invalidate,
   })
 }

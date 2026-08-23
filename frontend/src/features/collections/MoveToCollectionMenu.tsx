@@ -6,10 +6,19 @@ import { Button } from '@/components/ui/button'
 import { useCollections } from '@/features/collections/useCollections'
 import { useMoveImages } from '@/features/collections/useCollectionMutations'
 import { cn } from '@/lib/utils'
+import type { CollectionMoveSource } from '@/lib/api-client'
 
 type MoveToCollectionMenuProps = {
-  /** Images to move. Empty renders nothing. */
-  ids: readonly string[]
+  /** Which images to move: an explicit id list, or the filter that selects them. */
+  source: CollectionMoveSource
+  /**
+   * How many images the move addresses. Stated on the control *before* it acts,
+   * because the filter channel can move thousands of images the user cannot see
+   * on screen. Zero renders nothing.
+   */
+  count: number
+  /** Button text. Defaults to "Move to…", which suits a stated count beside it. */
+  label?: string
   /** Effective collection of the selection, when they all share one. */
   currentCollectionId?: string
   /** Called after a successful move, e.g. to clear a map selection. */
@@ -27,9 +36,17 @@ type MoveToCollectionMenuProps = {
  * The destination list includes the built-ins, because moving *back* to a split
  * is how a re-partition is undone — the backend clears the override rather than
  * storing a redundant one.
+ *
+ * The `source` is a union rather than an id array so this one control serves all
+ * four surfaces that need it — the map's rectangle, the grid's multi-select, the
+ * inspector's single image, and the filter bar's "everything matching" — without
+ * the two that are filter-shaped having to materialise thousands of ids in the
+ * browser first.
  */
 export function MoveToCollectionMenu({
-  ids,
+  source,
+  count,
+  label = 'Move to…',
   currentCollectionId,
   onMoved,
 }: MoveToCollectionMenuProps): JSX.Element | null {
@@ -37,11 +54,11 @@ export function MoveToCollectionMenu({
   const { data: collections } = useCollections()
   const move = useMoveImages()
 
-  if (ids.length === 0) return null
+  if (count === 0) return null
 
   const handleMove = (collectionId: string): void => {
     move.mutate(
-      { collectionId, ids },
+      { collectionId, source },
       {
         onSuccess: () => {
           setOpen(false)
@@ -60,14 +77,14 @@ export function MoveToCollectionMenu({
         onClick={() => setOpen((current) => !current)}
         disabled={move.isPending}
         aria-expanded={open}
-        title={`Reassign ${ids.length.toLocaleString()} image(s) to a collection. The dataset split is not changed.`}
+        title={`Reassign ${count.toLocaleString()} image(s) to a collection. The dataset split is not changed.`}
       >
         {move.isPending ? (
           <Loader2 className="animate-spin" aria-hidden="true" />
         ) : (
           <FolderInput aria-hidden="true" />
         )}
-        Move to…
+        {label}
       </Button>
 
       {open && collections !== undefined && (

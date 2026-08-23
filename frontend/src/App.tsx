@@ -8,7 +8,7 @@ import { ExportButton } from '@/features/export/ExportButton'
 import { FilterBar } from '@/features/filters/FilterBar'
 import { EMPTY_IMAGE_FILTER, type ImageFilter } from '@/features/filters/image-filter'
 import { GalleryView } from '@/features/gallery/GalleryView'
-import type { GalleryItem } from '@/features/gallery/gallery-item'
+import { placeholderGalleryItem, type GalleryItem } from '@/features/gallery/gallery-item'
 import { ImageInspectorDialog } from '@/features/inspector/ImageInspectorDialog'
 import { ProjectionView } from '@/features/projection/ProjectionView'
 import { SearchBar } from '@/features/search/SearchBar'
@@ -168,17 +168,7 @@ export function App(): JSX.Element {
         }}
         // Jumping to a neighbour reuses the same dialog: the inspector fetches
         // by id, so a bare item with the id is all it needs.
-        onInspect={(imageId) =>
-          setSelectedItem({
-            id: imageId,
-            imageUrl: '',
-            alt: `Flickr8k image ${imageId}`,
-            // Unknown until the inspector fetches the record; both are
-            // overwritten the moment it resolves.
-            split: '',
-            collection: '',
-          })
-        }
+        onInspect={(imageId) => setSelectedItem(placeholderGalleryItem(imageId))}
       />
     </div>
   )

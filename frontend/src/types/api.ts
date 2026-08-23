@@ -91,6 +91,12 @@ export type DatasetStats = {
   projection_available: boolean
   /** Whether the data-quality artefact exists; gates the quality filters. */
   analysis_available: boolean
+  /**
+   * Largest ZIP `POST /api/export/images` will build. A capability, not a
+   * statistic — the download button needs it to say what it will deliver
+   * instead of discovering the cap through a 413.
+   */
+  max_archive_images: number
   near_duplicate_images: number | null
   /** Near-duplicate pairs spanning two splits — the evaluation-leakage count. */
   cross_split_duplicate_pairs: number | null

@@ -56,6 +56,9 @@ def test_stats_reports_totals_and_per_split_breakdown(client: TestClient) -> Non
         "images_by_collection": {"train": 2, "validation": 1},
         "projection_available": False,
         "analysis_available": False,
+        # A capability rather than a statistic: the download button needs it to
+        # say what it will deliver instead of discovering the cap through a 413.
+        "max_archive_images": 2000,
         "near_duplicate_images": None,
         "cross_split_duplicate_pairs": None,
         "caption_retrieval": None,

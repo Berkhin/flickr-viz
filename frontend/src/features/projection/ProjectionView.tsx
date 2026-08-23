@@ -8,7 +8,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { MoveToCollectionMenu } from '@/features/collections/MoveToCollectionMenu'
 import { ExportButton } from '@/features/export/ExportButton'
 import type { ImageFilter } from '@/features/filters/image-filter'
-import type { GalleryItem } from '@/features/gallery/gallery-item'
+import { placeholderGalleryItem, type GalleryItem } from '@/features/gallery/gallery-item'
 import { HoverCard } from '@/features/projection/HoverCard'
 import { useImageSearch } from '@/features/search/useImageSearch'
 import { ScatterCanvas } from '@/features/projection/ScatterCanvas'
@@ -163,7 +163,11 @@ export function ProjectionView({ filter, target, onSelect }: ProjectionViewProps
                 lassoing a cluster on the embedding map and moving it is the
                 point of having a map at all.
               */}
-              <MoveToCollectionMenu ids={selectedIds} onMoved={() => setSelected(new Set())} />
+              <MoveToCollectionMenu
+                source={{ kind: 'ids', ids: selectedIds }}
+                count={selectedIds.length}
+                onMoved={() => setSelected(new Set())}
+              />
               <ExportButton scope={{ filter, ids: selectedIds }} />
             </>
           )}
@@ -182,19 +186,13 @@ export function ProjectionView({ filter, target, onSelect }: ProjectionViewProps
             setHover(point === null || at === null ? null : { point, at })
           }
           onActivate={(point) =>
-            onSelect({
-              id: point.id,
-              // The map payload carries no URL; the inspector fetches the record
-              // by id, and these two fields only seed what it shows immediately.
-              imageUrl: '',
-              alt: `Flickr8k image ${point.id}`,
-              split: point.split,
-              // The map colours by ground-truth split and carries no collection
-              // (see ProjectionPoint in the backend's domain model), so the
-              // split is the truthful seed. The inspector fetches the real
-              // effective collection with the record.
-              collection: point.split,
-            })
+            // The map payload carries no URL and no collection (see
+            // ProjectionPoint in the backend's domain model); the inspector
+            // fetches the record by id and overwrites all of this. The split is
+            // the one truthful thing the point carries, so it is the seed.
+            onSelect(
+              placeholderGalleryItem(point.id, { split: point.split, collection: point.split }),
+            )
           }
         />
 

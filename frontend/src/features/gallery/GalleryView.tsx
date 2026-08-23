@@ -4,6 +4,7 @@ import { FilterX, ImageOff, Loader2 } from 'lucide-react'
 
 import { Button } from '@/components/ui/button'
 import { EmptyState, ErrorNotice } from '@/components/StatusPanel'
+import { useCollectionLabel } from '@/features/collections/useCollectionLabel'
 import { isFilterActive, type ImageFilter } from '@/features/filters/image-filter'
 import { ImageGrid, ImageGridSkeleton } from '@/features/gallery/ImageGrid'
 import { galleryItemFromSummary, type GalleryItem } from '@/features/gallery/gallery-item'
@@ -18,11 +19,15 @@ type GalleryViewProps = {
 export function GalleryView({ filter, onSelect }: GalleryViewProps): JSX.Element {
   const { data, error, status, fetchNextPage, hasNextPage, isFetching, isFetchingNextPage } =
     useImageList(filter)
+  // Once per view, not once per card: this subscribes to the collections query.
+  const collectionLabel = useCollectionLabel()
 
   if (status === 'pending') return <ImageGridSkeleton />
   if (status === 'error') return <ErrorNotice title="Could not load the dataset" error={error} />
 
-  const items = data.pages.flatMap((page) => page.items.map(galleryItemFromSummary))
+  const items = data.pages.flatMap((page) =>
+    page.items.map((summary) => galleryItemFromSummary(summary, collectionLabel)),
+  )
   const firstPage = data.pages[0]
   const total = firstPage?.total ?? 0
   const corpusTotal = firstPage?.corpus_total ?? 0
@@ -64,7 +69,7 @@ export function GalleryView({ filter, onSelect }: GalleryViewProps): JSX.Element
         )}
       </p>
 
-      <ImageGrid items={items} onSelect={onSelect} />
+      <ImageGrid items={items} onSelect={onSelect} filter={filter} />
 
       {hasNextPage && (
         <div className="flex justify-center pt-2">

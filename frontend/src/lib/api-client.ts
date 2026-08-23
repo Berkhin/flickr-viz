@@ -370,16 +370,46 @@ export function deleteCollection(collectionId: string, signal?: AbortSignal): Pr
   })
 }
 
-/** Move images into a collection, reporting what changed and what was unknown. */
+/**
+ * Which images a move addresses.
+ *
+ * A union rather than two optional fields, for the same reason
+ * {@link SearchTarget} is one: the backend requires exactly one of `ids` and
+ * `filter` and rejects a body carrying both, so a shape that cannot express the
+ * invalid state cannot send the invalid request.
+ *
+ * The `filter` arm is what makes "quarantine the 200 weak captions" a single
+ * action — that set is scattered across the whole embedding cloud, so no
+ * rectangle on the map can approximate it and no one is going to click 200
+ * times.
+ */
+export type CollectionMoveSource =
+  { kind: 'ids'; ids: readonly string[] } | { kind: 'filter'; filter: ImageFilter }
+
+/**
+ * Move images into a collection, reporting what changed and what was unknown.
+ *
+ * `unknown` is always empty on the filter channel — every id came out of the
+ * index server-side — and is the reporting channel that matters when a list of
+ * ids was pasted in from somewhere else.
+ *
+ * A selection larger than the server's ceiling fails with a 413 before anything
+ * is written, which surfaces here as an `ApiError`.
+ */
 export function moveImagesToCollection(
   collectionId: string,
-  ids: readonly string[],
+  source: CollectionMoveSource,
   signal?: AbortSignal,
 ): Promise<CollectionMove> {
+  const body =
+    source.kind === 'ids'
+      ? { ids: [...source.ids] }
+      : { filter: filterRequestFields(source.filter) }
+
   return request<CollectionMove>(`/collections/${encodeURIComponent(collectionId)}/images`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ids: [...ids] }),
+    body: JSON.stringify(body),
     signal,
   })
 }
