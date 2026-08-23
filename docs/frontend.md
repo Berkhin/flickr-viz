@@ -206,9 +206,9 @@ protection — see the "colour by" proposal in the PR description.
 `vite: ^6 || ^7 || ^8`, verified against the installed Vite 8.2.1) and configured in
 `vite.config.ts` through `defineConfig` from `vitest/config` — one config file, so the `@`
 alias is defined once. `environment: 'node'`: what is under test is arithmetic over a
-`Float32Array`, and jsdom would be a dependency bought for nothing, since the canvas
-component needs a real browser rather than a simulated one to be worth testing. There is
-still no component or e2e suite; the UI verification below is scripted but manual.
+`Float32Array` and string parsing, and jsdom would be a dependency bought for nothing —
+the canvas component needs a real browser rather than a simulated one to be worth testing.
+There is still no component or e2e suite; the UI verification below is scripted but manual.
 
 ## Deviations from the scaffold and the docs
 
@@ -353,8 +353,9 @@ weak-caption images returned `{moved: 200}` in 0.38 s; repeating it returned
 `{moved: 0, unchanged: 200}`; `images_by_split` stayed 6 000 / 1 000 / 1 000 throughout and
 `cross_split_duplicate_pairs` stayed 22.
 
-**Not yet covered:** the only automated frontend tests are the nine Vitest cases over
-`pointsInBox`. There is no component suite (no React Testing Library) and no e2e, so nothing
+**Not yet covered:** the only automated frontend tests are the 16 Vitest cases over
+`pointsInBox` and `parseImageIdList` — the two modules that are pure functions. There is no
+component suite (no React Testing Library) and no e2e, so nothing
 guards the wiring the table above checks by hand. The `ErrorNotice` paths were not exercised against a real
 failure (the backend never errored during the run), and the app has only been viewed at
 1600×1100 — the responsive ramp below `sm` is unverified, and the map assumes a pointer:

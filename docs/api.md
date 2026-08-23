@@ -352,6 +352,42 @@ are not in this corpus" is the single most useful thing an import can tell you. 
 cannot be an image id at all are filtered out in the browser and reported alongside it,
 because one of them would otherwise `422` the whole batch with a message naming a field index.
 
+## Getting the partition out: `scripts/export_split.py`
+
+Everything above keeps the partition inside the tool. A collection reached disk only as a
+CSV downloaded through a browser or a ZIP of JPEGs, no training run could be pointed at
+`data/collections.db` in any supported way, and nothing under `scripts/` knew collections
+existed — so the output of the work was a file in `~/Downloads`.
+
+```bash
+python scripts/export_split.py                 # data/splits.json
+python scripts/export_split.py --format csv    # data/splits.csv, for pandas
+python scripts/export_split.py --force         # rewrite regardless
+```
+
+It performs the same join the serving layer does — *split, unless an override says
+otherwise* — and writes image id → effective collection **with the ground-truth split kept
+beside it**, plus a header block naming every collection, its size, and the provenance of its
+most recent batch.
+
+- **Read-only with respect to both stores.** The index is opened for reading like every other
+  script here, and `collections.db` is opened through SQLite's `mode=ro` URI, which refuses
+  writes at the engine rather than by convention — verified on this Python's SQLite 3.53.1.
+  This is the sanctioned bridge out; it does not make `scripts/` a writer.
+- **It must therefore tolerate a store it cannot migrate.** A `collections.db` written before
+  the provenance columns existed exports without them and says so, rather than demanding the
+  API be started first — the offline bridge depending on the online one would be the wrong
+  way round for the file a training run reads.
+- **Idempotent on the partition, not the clock.** Without `--force` it compares everything but
+  `generated_at` and keeps the existing file when nothing has changed. Comparing whole files
+  would rewrite on every run to record that nothing happened.
+- **CSV rows carry ids only.** The header rides above them as `# ` comment lines so
+  `pd.read_csv(path, comment="#")` works, and a collection name containing `#` would break
+  exactly that reader — so names live in the header block, joinable on `collection_id`. JSON
+  is the format that keeps the provenance as data.
+- Written atomically through a temporary sibling, like the other artefacts, so a reader never
+  sees half a file.
+
 ## The image archive
 
 `POST /api/export/images` streams the selection as a ZIP of the original JPEGs, sharing all
@@ -486,11 +522,16 @@ The collection overlay and the ZIP archive were verified the same way, against t
 
 `ruff check`, `ruff format --check` and `mypy --strict` all pass.
 
-The manual pass is backed by an automated one: `backend/tests/test_api.py` plus
-`backend/tests/test_filters.py` (137 cases, ~4 s) drive the same contract through
-`TestClient`, with only `lancedb.connect` and the `SentenceTransformer` constructor stubbed — the lifespan, dependency wiring,
+The manual pass is backed by an automated one: `backend/tests/` (175 cases, ~6 s) drives the
+same contract through `TestClient`, with only `lancedb.connect` and the `SentenceTransformer`
+constructor stubbed — the lifespan, dependency wiring,
 services, repository row mapping and Pydantic serialization all run for real. Fixtures and
 the in-memory LanceDB double live in `backend/tests/conftest.py`.
+
+`test_export_split.py` is the one module that does not go through the HTTP boundary: the
+offline export's join, its two renderers and its idempotence check are pure functions, and
+that is the shape worth testing directly. Its LanceDB projection is not covered — four lines
+of query builder, where a double would assert our idea of lancedb rather than lancedb.
 
 That double **evaluates** filter predicates instead of recording them, and raises on any
 clause shape it does not recognise. Without that, every filtering test would pass whether
