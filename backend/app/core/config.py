@@ -40,13 +40,20 @@ class Settings(BaseSettings):
         max_archive_images: Ceiling on how many images one ZIP download may
             contain. Roughly 8 000 JPEGs at a few hundred KB each is about a
             gigabyte, which is not a response to start streaming by accident.
-        max_collection_move_images: Ceiling on how many images one move may
-            re-assign, whether they were named as ids or matched by a filter.
-            Defaults to the size of the shipped corpus, so "quarantine every
-            weak caption" and even "move everything" both work here, while a
-            larger corpus refuses rather than silently making every filtered
-            query carry a few hundred kilobytes of id literals. The cost model
-            is in :class:`~app.exceptions.CollectionMoveTooLargeError`.
+        max_collection_overrides: Ceiling on how many images may sit in a
+            collection other than their own split, in total across the store —
+            not per move, which bounds nothing, since the same total is
+            reachable in batches. Every override becomes an id literal in each
+            subsequent filtered query, and the cost is linear in it: measured on
+            the real 8 000-row table, a filtered ``count_rows`` goes from 22 ms
+            with none to 222 ms at this default and 1.6 s at a full
+            re-partition. 1 000 is set where the query is still interactive and
+            leaves generous room for the sets the overlay is *for* — the 32
+            cross-split duplicates, the 200 weak captions, a holdout of a few
+            hundred. Re-partitioning a whole corpus is a different operation and
+            belongs in a new index; see ``docs/collections-next.md``. The full
+            cost model is in
+            :class:`~app.exceptions.CollectionMoveTooLargeError`.
         clip_model_id: Bi-encoder used for *text* queries. It must be the same
             checkpoint the images were embedded with — a mismatch silently
             yields a shared space that isn't shared, and search degrades to
@@ -85,7 +92,7 @@ class Settings(BaseSettings):
     collections_db_file_name: str = "collections.db"
 
     max_archive_images: int = 2000
-    max_collection_move_images: int = 8000
+    max_collection_overrides: int = 1000
 
     clip_model_id: str = "clip-ViT-B-32"
     torch_device: Literal["cpu"] = "cpu"

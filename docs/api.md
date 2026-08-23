@@ -284,13 +284,22 @@ sometimes is not there.
 naming the count and the ceiling, as `POST /export/images` does). The bound that matters is
 not the request body: a filter-driven move sends four short fields and can address the whole
 corpus. It is what the move *leaves behind*. Every override becomes a literal in the id lists
-`filters.py` embeds in every later filtered query — roughly 26 bytes per override at
-Flickr8k's ~22-character ids, so a fully re-partitioned 8 000-image corpus costs about 200 KB
-of predicate text on each filtered scan. The default is therefore "the whole shipped corpus,
-and no more": *quarantine every weak caption* works, *move all 8 000* works, and a larger
-corpus refuses rather than discovering the cost as a slow gallery. It is
-`FLICKR8K_MAX_COLLECTION_MOVE_IMAGES`, and `MAX_COLLECTION_MOVE_IMAGES` in `schemas.py`
-bounds the request array to match.
+`filters.py` embeds in every later filtered query, and the cost is linear in the total.
+Measured on the real 8 000-row table: a filtered `count_rows` takes 22 ms with no override,
+222 ms at 1 000, and 1.6 s once the corpus is fully re-partitioned into a 194 KB predicate.
+
+**So the ceiling is on the accumulated overlay, not on one request** — checking the batch
+bounds nothing, because the same total is reachable as eight moves of a thousand. It is
+`FLICKR8K_MAX_COLLECTION_OVERRIDES`, default **1 000**: the last size at which a filtered
+query is still interactive, with room for every set the overlay is *for* — the 32 cross-split
+duplicates, the 200 weak captions, a holdout of a few hundred. `MAX_COLLECTION_MOVE_IMAGES`
+in `schemas.py` separately bounds the request array to the corpus size; a body under that is
+still refused with a `413` when it would push the total over.
+
+The check runs *after* the reset/move split is known and counts what the overlay would hold
+afterwards, so a move that only returns images to their splits always succeeds — a store at
+the ceiling can still be emptied. Re-partitioning a whole corpus is a different operation and
+belongs in a newly ingested index; see [`collections-next.md`](./collections-next.md).
 
 **The destination is checked before the selection.** A move whose every image resolves to a
 *reset* — each one going back to its own split — never reaches the store's foreign key, so

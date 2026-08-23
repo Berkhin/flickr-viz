@@ -116,10 +116,12 @@ CollectionName = Annotated[
 #: which addresses sets — ``weak-captions``, ``cross-split-duplicate`` — that are
 #: scattered across the whole corpus and can legitimately be all of it.
 #:
-#: This bounds the *body*; the ceiling that actually matters is
-#: ``Settings.max_collection_move_images``, applied to both channels in the
-#: service, because the cost is the override rows the move leaves behind rather
-#: than the bytes it arrived in. See :class:`~app.exceptions.CollectionMoveTooLargeError`.
+#: This bounds the *body* only — one array cannot be longer than the corpus.
+#: The ceiling that actually governs is ``Settings.max_collection_overrides``,
+#: applied in the service to the total the store would hold afterwards, because
+#: the cost is the accumulated override rows rather than the bytes any one
+#: request arrived in. A body under this limit is still refused when it would
+#: push that total over. See :class:`~app.exceptions.CollectionMoveTooLargeError`.
 MAX_COLLECTION_MOVE_IMAGES: Final = 8000
 
 #: Ceiling on a ZIP download. Roughly 8 000 Flickr8k JPEGs at a few hundred KB

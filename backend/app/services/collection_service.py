@@ -30,7 +30,7 @@ class CollectionService:
         self,
         repository: ImageRepository,
         collections: CollectionRepository,
-        max_move_images: int,
+        max_overrides: int,
     ) -> None:
         """Bind the service to both stores.
 
@@ -38,13 +38,15 @@ class CollectionService:
             repository: The corpus index, consulted for ground-truth splits and
                 to validate that a moved id actually exists.
             collections: The overlay store.
-            max_move_images: Ceiling on how many images one move may re-assign.
-                Applied to both channels rather than to the request body,
-                because the cost is the override rows a move leaves behind.
+            max_overrides: Ceiling on how many overrides the store may hold in
+                total, checked against the state a move would *leave behind*
+                rather than against the size of the move. Bounding the request
+                instead is no bound at all: the cost is carried by the
+                accumulated rows, so the same total is reachable in batches.
         """
         self._repository = repository
         self._collections = collections
-        self._max_move_images = max_move_images
+        self._max_overrides = max_overrides
 
     async def overlay(self) -> CollectionOverlay:
         """Read the current override state.
@@ -172,13 +174,12 @@ class CollectionService:
             The same ``(moved, unchanged, unknown)`` triple as :meth:`move_images`.
 
         Raises:
-            CollectionMoveTooLargeError: If the filter selects more images than
-                the configured ceiling.
+            CollectionMoveTooLargeError: If the resulting overlay would exceed
+                the configured ceiling. Raised by :meth:`move_images`, which is
+                the single place the bound is enforced.
             CollectionNotFoundError: If the destination does not exist.
         """
         count = await anyio.to_thread.run_sync(partial(self._repository.count, image_filter))
-        if count > self._max_move_images:
-            raise CollectionMoveTooLargeError(count, self._max_move_images)
         image_ids = await anyio.to_thread.run_sync(
             partial(self._repository.list_ids, image_filter, limit=count)
         )
@@ -219,17 +220,17 @@ class CollectionService:
             idempotent rather than merely harmless.
 
         Raises:
-            CollectionMoveTooLargeError: If more images are named than the
-                configured ceiling. Enforced here rather than only by the
-                request schema, so the bound holds for every caller.
+            CollectionMoveTooLargeError: If the overlay would end up holding
+                more overrides than the configured ceiling. Checked on the
+                resulting total rather than on this batch, and after the
+                reset/move split is known, so returning images to their splits
+                always succeeds and can bring a full store back under the bound.
             CollectionNotFoundError: If the destination does not exist. Checked
                 up front rather than left to the store, because a move whose
                 every image resolves to a *reset* never reaches the store's own
                 foreign key — so a typo'd destination would answer 200.
         """
         requested = list(dict.fromkeys(image_ids))
-        if len(requested) > self._max_move_images:
-            raise CollectionMoveTooLargeError(len(requested), self._max_move_images)
         known_collections = await anyio.to_thread.run_sync(self._collections.kinds)
         if collection_id not in known_collections:
             raise CollectionNotFoundError(collection_id)
@@ -248,6 +249,17 @@ class CollectionService:
                 to_reset.append(image_id)
             else:
                 to_move.append(image_id)
+
+        # The bound is on what the store will hold afterwards, not on this
+        # batch. `to_move` adds a row only for an image that has none yet;
+        # `to_reset` removes one only from an image that has one.
+        prospective = (
+            len(assignments)
+            + sum(1 for image_id in to_move if image_id not in assignments)
+            - sum(1 for image_id in to_reset if image_id in assignments)
+        )
+        if prospective > self._max_overrides:
+            raise CollectionMoveTooLargeError(prospective, self._max_overrides)
 
         moved = await anyio.to_thread.run_sync(
             self._collections.move_images, collection_id, to_move, origin, origin_detail

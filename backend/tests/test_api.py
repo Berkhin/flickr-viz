@@ -1398,6 +1398,54 @@ def test_an_oversized_move_is_refused_on_either_channel(
     assert _collections(client_with_a_tiny_move_cap)["Holdout"]["size"] == 0
 
 
+def test_the_ceiling_cannot_be_reached_in_batches(
+    client_with_a_tiny_move_cap: TestClient,
+) -> None:
+    """The bound is on the accumulated overlay, not on one request.
+
+    This is the invariant the ceiling exists for, and the one a per-request
+    check silently fails: with a cap of N, two moves of one image each reach
+    N + 1 overrides while neither request is individually oversized. Every
+    override is an id literal in each subsequent filtered query, so the cost is
+    carried by the total — measured on the real corpus, a filtered count goes
+    from 22 ms at zero overrides to 1.6 s at a full re-partition. Bounding the
+    batch bounds nothing.
+    """
+    collection_id = _create(client_with_a_tiny_move_cap, "Holdout")
+    url = f"/api/collections/{collection_id}/images"
+
+    first = client_with_a_tiny_move_cap.post(url, json={"ids": [DOG_ID]})
+    assert first.status_code == status.HTTP_200_OK
+    assert _collections(client_with_a_tiny_move_cap)["Holdout"]["size"] == 1
+
+    second = client_with_a_tiny_move_cap.post(url, json={"ids": [SLIDE_ID]})
+
+    assert second.status_code == status.HTTP_413_CONTENT_TOO_LARGE
+    assert _collections(client_with_a_tiny_move_cap)["Holdout"]["size"] == 1
+
+
+def test_returning_images_to_their_split_is_never_refused(
+    client_with_a_tiny_move_cap: TestClient,
+) -> None:
+    """A full store must still be emptiable.
+
+    The check runs after the reset/move split is known and counts what the
+    overlay would hold *afterwards*, so a move that only clears overrides
+    lowers the total and passes even at the ceiling. Checking before that split
+    would strand a user at the cap with no way back.
+    """
+    collection_id = _create(client_with_a_tiny_move_cap, "Holdout")
+    client_with_a_tiny_move_cap.post(
+        f"/api/collections/{collection_id}/images", json={"ids": [DOG_ID]}
+    )
+    assert _collections(client_with_a_tiny_move_cap)["Holdout"]["size"] == 1
+
+    back = client_with_a_tiny_move_cap.post("/api/collections/train/images", json={"ids": [DOG_ID]})
+
+    assert back.status_code == status.HTTP_200_OK
+    assert _collections(client_with_a_tiny_move_cap)["Holdout"]["size"] == 0
+
+
 def test_moving_into_an_unknown_collection_is_a_404_even_when_nothing_moves(
     client: TestClient,
 ) -> None:

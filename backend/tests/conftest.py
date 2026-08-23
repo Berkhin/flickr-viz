@@ -677,15 +677,15 @@ def client_with_analysis(written_analysis: Path, client: TestClient) -> TestClie
     return client
 
 
-#: Move ceiling used by :func:`client_with_a_tiny_move_cap`. One, because the
-#: fixture corpus has three rows and the refusal has to be reachable without
-#: inventing 8 000 of them.
+#: Override ceiling used by :func:`client_with_a_tiny_move_cap`. One, because
+#: the fixture corpus has three rows and the refusal has to be reachable
+#: without inventing a thousand of them.
 TINY_MOVE_CAP: Final = 1
 
 
 @pytest.fixture
 def tiny_move_cap(monkeypatch: pytest.MonkeyPatch) -> int:
-    """Shrink ``max_collection_move_images`` before the app is constructed.
+    """Shrink ``max_collection_overrides`` before the app is constructed.
 
     Declared *before* ``client`` in the signature of the fixture below, on the
     same reasoning as ``written_analysis``: the setting is read once when the
@@ -695,7 +695,7 @@ def tiny_move_cap(monkeypatch: pytest.MonkeyPatch) -> int:
     Returns:
         The ceiling that will be in force.
     """
-    monkeypatch.setenv("FLICKR8K_MAX_COLLECTION_MOVE_IMAGES", str(TINY_MOVE_CAP))
+    monkeypatch.setenv("FLICKR8K_MAX_COLLECTION_OVERRIDES", str(TINY_MOVE_CAP))
     return TINY_MOVE_CAP
 
 

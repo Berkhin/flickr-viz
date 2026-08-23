@@ -21,12 +21,32 @@ The dialect notes below were each confirmed by executing them against the real
   inside a pre-filter was not something to assume; it was run against the real
   table before this code was written. See ``docs/api.md``.
 
-**Cost note.** The collection group embeds two id lists as literals on every
-filtered query. Both are bounded by the number of images the user has *moved*,
-not by the corpus, so in normal use they are a handful of ids. A user who
-re-partitions the entire corpus would produce a predicate of a few hundred
-kilobytes. That is not pre-optimised here; measure before trading it for a
-materialised id set, which is correct but pays a full scan.
+**Cost note — measured, on the real 8 000-row table.** The collection group
+embeds two id lists as literals on every filtered query, and the cost is linear
+in their combined length:
+
+===============  ==========  =================  ===================
+overrides        predicate   ``count_rows``     search (pre-filter)
+===============  ==========  =================  ===================
+0                  0 KB           22 ms                50 ms
+100                2.4 KB         46 ms                60 ms
+1 000             24 KB          222 ms               245 ms
+4 000             97 KB          847 ms               945 ms
+8 000 (all)      194 KB        1 637 ms             1 788 ms
+===============  ==========  =================  ===================
+
+The earlier note here asked for this measurement before trading the literals for
+a materialised id set. The answer is that no encoding rescues the tail: the
+selection can be written as its members, as its complement, or as split plus
+deltas, and a corpus split evenly between two collections still names at least
+4 000 ids whichever is chosen — about a 2x saving on a 38x regression.
+
+So the bound is a product decision rather than an optimisation, and it lives in
+``Settings.max_collection_overrides`` (default 1 000, the last row above that is
+still interactive). The overlay is the mechanism for a *delta* — a quarantine, a
+holdout, a review queue. Re-partitioning a whole corpus is a different operation
+and belongs in a newly ingested index, where the partition is a column again
+rather than a literal; see ``docs/collections-next.md``.
 """
 
 from __future__ import annotations

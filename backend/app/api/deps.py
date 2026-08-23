@@ -232,7 +232,7 @@ def get_collection_service(resources: ResourcesDep) -> CollectionService:
     return CollectionService(
         resources.image_repository,
         resources.collection_repository,
-        max_move_images=resources.settings.max_collection_move_images,
+        max_overrides=resources.settings.max_collection_overrides,
     )
 
 

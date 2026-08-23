@@ -101,28 +101,38 @@ class DuplicateCollectionNameError(Flickr8kError):
 
 
 class CollectionMoveTooLargeError(Flickr8kError):
-    """A single move would re-assign more images than the configured ceiling.
+    """A move would leave more overrides in the store than the ceiling allows.
 
     The ceiling is not about the request body — a filter-driven move sends four
     short fields and can still address the whole corpus. It is about what the
     move *leaves behind*: every override becomes a literal in the id lists that
     :mod:`app.repositories.filters` embeds in every subsequent filtered query.
-    At Flickr8k's ~22-character ids that is roughly 26 bytes per override, so a
-    fully re-partitioned 8 000-image corpus costs about 200 KB of predicate text
-    on each filtered scan. Refusing above a stated bound keeps that cost
-    knowable instead of discovering it as a slow gallery.
+
+    Measured against the real 8 000-row table, ``count_rows`` on a filtered
+    query costs 22 ms with no override in play and rises linearly with the id
+    list: 46 ms at 100 overrides, 222 ms at 1 000, 847 ms at 4 000, and 1.6 s
+    once the whole corpus is re-partitioned (a 194 KB predicate). Vector search
+    with the same pre-filter tracks it. That is the cost this bound exists to
+    keep knowable rather than discovering it as a slow gallery.
+
+    **The bound is therefore on the accumulated total, not on one request.**
+    Checking the batch size instead bounds nothing at all: the same 8 000
+    overrides are reachable as eight moves of a thousand, which is what the
+    previous wording of this message actively suggested doing.
     """
 
     def __init__(self, count: int, maximum: int) -> None:
         """Record both numbers so the message can name them.
 
         Args:
-            count: Images the move would re-assign.
+            count: Overrides the store would hold once the move was applied.
             maximum: Configured ceiling.
         """
         super().__init__(
-            f"The move addresses {count} images, above the limit of {maximum}. "
-            "Narrow the filter, or move them in batches."
+            f"This move would leave {count} images assigned to a collection, above the "
+            f"limit of {maximum}. Narrow the filter, or return images to their splits "
+            "first — splitting it into smaller moves reaches the same total and is "
+            "refused the same way."
         )
         self.count = count
         self.maximum = maximum
