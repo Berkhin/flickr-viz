@@ -7,7 +7,6 @@ import { Input } from '@/components/ui/input'
 import { CollectionChips } from '@/features/collections/CollectionChips'
 import { CollectionManagerDialog } from '@/features/collections/CollectionManagerDialog'
 import { MoveToCollectionMenu } from '@/features/collections/MoveToCollectionMenu'
-import { ArchiveButton } from '@/features/export/ArchiveButton'
 import { Chip } from '@/features/filters/Chip'
 import { useDebouncedValue } from '@/features/filters/useDebouncedValue'
 import { useFilteredTotal } from '@/features/gallery/useImageList'
@@ -125,7 +124,6 @@ export function FilterBar({ filter, onChange }: FilterBarProps): JSX.Element {
           <Settings2 aria-hidden="true" />
           <span className="sr-only">Manage collections</span>
         </Button>
-        <ArchiveButton filter={filter} />
       </div>
 
       <div className="relative min-w-56 flex-1">
@@ -176,7 +174,7 @@ export function FilterBar({ filter, onChange }: FilterBarProps): JSX.Element {
             Shown only when a filter is active. Unfiltered, this would be a
             one-click "move all 8 000 images", which is legal, occasionally
             wanted, and not something to leave sitting in a toolbar aimed at
-            nobody — the same reasoning that gates the archive button.
+            nobody.
 
             "matching the filter", spelled out, because a search can be running
             at the same time: the ranked view then shows twenty hits while this

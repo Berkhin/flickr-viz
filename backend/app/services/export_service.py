@@ -170,12 +170,6 @@ class ExportService:
         client selected those exact images and silently dropping some would be
         surprising.
 
-        Public rather than private because
-        :class:`~app.services.archive_service.ArchiveService` selects images by
-        exactly these four modes. Duplicating the precedence rules there would
-        mean two places that could disagree about what "the current selection"
-        means, which is worse than one shared entry point.
-
         Args:
             image_filter: Narrowing for the ranked and whole-slice modes.
             image_ids: Explicit selection, highest precedence.
@@ -285,11 +279,6 @@ async def render_csv(records: AsyncIterator[ExportRecord]) -> AsyncIterator[str]
     Uses :mod:`csv` rather than string joining so that a caption containing a
     comma, a quote or a newline — Flickr8k has all three — is quoted correctly
     instead of corrupting the file.
-
-    Public because :class:`~app.services.archive_service.ArchiveService` embeds
-    the same table as ``manifest.csv`` inside its ZIP. One renderer means the
-    manifest in the archive and the manifest downloaded on its own cannot
-    disagree about columns.
 
     Args:
         records: The records to serialise.

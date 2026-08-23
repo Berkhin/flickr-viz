@@ -36,7 +36,7 @@ src/
 │   ├── filters/             # collection, caption-text and quality filters; wire encoding
 │   ├── collections/         # the user's corpus partition: chips, manager, move menu
 │   ├── projection/          # embedding map: canvas, viewport maths, palette, hover
-│   ├── export/              # CSV/JSONL manifest and ZIP archive buttons, with their mutations
+│   ├── export/              # CSV/JSONL manifest button, with its mutation
 │   ├── inspector/           # detail dialog + detail hook
 │   └── stats/               # footer counts
 ├── lib/                     # api-client, query-keys, cn()
@@ -162,8 +162,7 @@ the ranked view then shows twenty hits while this still addresses everything the
 selects. The move endpoint has no ranking channel.
 
 It is shown only when a filter is active. Unfiltered it would be a one-click "move all
-8 000 images" sitting in a toolbar aimed at nobody — the same reasoning that gates the
-archive button on a collection being selected.
+8 000 images" sitting in a toolbar aimed at nobody.
 
 **The grid has multi-select: a checkbox on hover, not a selection mode.** A mode is a state
 to enter, remember you are in, and leave; a checkbox leaves the card's primary action —
@@ -185,16 +184,6 @@ a built-in's id is its split name, so `train` reads fine and a user collection r
 uses; only the text changes. The hook is called once per view and the name is stamped onto
 the `GalleryItem` in the mapper — one subscription to the collections query per view rather
 than one per card, which at 250 cards would re-render the whole grid on every move.
-
-**The archive button's number is the count actually in scope.** It used to sum
-`collection.size`, which ignores the caption and quality filters the endpoint honours — so
-it could promise 5 982 images and deliver 300. And `train` alone (5 999) is above the
-server's 2 000 archive ceiling, so that promise was one the server was guaranteed to answer
-with a `413`. It now reads the same filtered total the move affordance does, and disables
-itself with both numbers in the title when the scope exceeds `max_archive_images` — which
-`GET /api/dataset/stats` reports for exactly this reason, alongside the two availability
-flags. Mirroring the default as a client constant would have been wrong in the one direction
-that matters: a server configured *lower* would make the button optimistic again.
 
 **The map still colours by split, not collection.** `ProjectionPoint` carries no collection
 field. The palette has five chart slots and the map is the one view that still shows the
@@ -346,7 +335,6 @@ touch real state):
 | Grid badge for an image in a user collection | `376a6824e79b41f8b0df914b0a2baaf4` | `new test` |
 | Filter bar, that collection selected | no bulk affordance | `Move 1 matching the filter…` |
 | Grid multi-select | absent | 50 checkboxes, 3 clicked → `3 selected · Clear · Move to… · Export 3 selected` |
-| Archive button on `train` (5 999, cap 2 000) | `Download 5,999 images`, enabled, → `413` | `Download 5,999 images`, **disabled**, "above this server's archive limit of 2,000" |
 
 And directly against the API on the full corpus: a filter-driven move of the 200
 weak-caption images returned `{moved: 200}` in 0.38 s; repeating it returned

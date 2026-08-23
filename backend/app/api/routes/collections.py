@@ -67,8 +67,7 @@ def _too_large(error: CollectionMoveTooLargeError) -> HTTPException:
     """Translate an over-sized move into a 413.
 
     413 rather than 400 or 422: the request is well-formed and every field is
-    valid — it is the *size* of what it addresses that is refused, which is the
-    same reasoning that gives ``POST /export/images`` its 413.
+    valid — it is the *size* of what it addresses that is refused.
     """
     return HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail=str(error))
 

@@ -16,7 +16,6 @@ import csv
 import io
 import json
 import sqlite3
-import zipfile
 from pathlib import Path
 from typing import Any, Final
 
@@ -82,9 +81,6 @@ def test_stats_reports_totals_and_per_split_breakdown(client: TestClient) -> Non
         "images_by_collection": {"train": 2, "validation": 1},
         "projection_available": False,
         "analysis_available": False,
-        # A capability rather than a statistic: the download button needs it to
-        # say what it will deliver instead of discovering the cap through a 413.
-        "max_archive_images": 2000,
         "near_duplicate_images": None,
         "cross_split_duplicate_pairs": None,
         "cross_collection_duplicate_pairs": None,
@@ -1755,110 +1751,3 @@ def test_an_override_for_a_missing_image_does_not_inflate_a_collection(
         "train": 2,
         "validation": 1,
     }
-
-
-# --------------------------------------------------------------------------- #
-# POST /api/export/images — the ZIP archive
-# --------------------------------------------------------------------------- #
-
-
-def _archive(body: bytes) -> zipfile.ZipFile:
-    """Open a downloaded archive for inspection."""
-    return zipfile.ZipFile(io.BytesIO(body))
-
-
-def test_the_archive_holds_the_selected_jpegs_and_a_manifest(
-    client: TestClient, written_images: dict[str, bytes]
-) -> None:
-    """The pixels and the captions travel together.
-
-    A directory of JPEGs on its own loses everything the dataset is for, which
-    is why the manifest is inside the archive rather than a second download.
-    """
-    response = client.post("/api/export/images", json={"ids": [DOG_ID]})
-
-    assert response.status_code == status.HTTP_200_OK
-    assert response.headers["content-type"] == "application/zip"
-    with _archive(response.content) as archive:
-        assert sorted(archive.namelist()) == [f"{DOG_ID}.jpg", "manifest.csv"]
-        assert archive.read(f"{DOG_ID}.jpg") == written_images[f"{DOG_ID}.jpg"]
-        assert [row["id"] for row in _csv_rows(archive.read("manifest.csv").decode())] == [DOG_ID]
-
-
-def test_the_archive_is_stored_not_deflated(
-    client: TestClient, written_images: dict[str, bytes]
-) -> None:
-    """JPEGs are already compressed; deflating them burns CPU for nothing."""
-    response = client.post("/api/export/images", json={"ids": [DOG_ID]})
-
-    with _archive(response.content) as archive:
-        assert archive.getinfo(f"{DOG_ID}.jpg").compress_type == zipfile.ZIP_STORED
-
-
-def test_the_archive_honours_a_collection_filter(
-    client: TestClient, written_images: dict[str, bytes]
-) -> None:
-    """The download button's whole purpose: the selected collections, as files."""
-    collection_id = _create(client, "Holdout")
-    client.post(f"/api/collections/{collection_id}/images", json={"ids": [CLIMB_ID]})
-
-    response = client.post("/api/export/images", json={"collections": [collection_id]})
-
-    with _archive(response.content) as archive:
-        assert sorted(archive.namelist()) == [f"{CLIMB_ID}.jpg", "manifest.csv"]
-
-
-def test_the_archive_deduplicates_repeated_ids(
-    client: TestClient, written_images: dict[str, bytes]
-) -> None:
-    """An explicit selection can repeat an id; zipfile would emit two entries."""
-    response = client.post("/api/export/images", json={"ids": [DOG_ID, DOG_ID]})
-
-    with _archive(response.content) as archive:
-        assert archive.namelist().count(f"{DOG_ID}.jpg") == 1
-
-
-def test_a_missing_image_file_is_skipped_and_recorded(client: TestClient, data_dir: Path) -> None:
-    """A file that vanished cannot fail the response, so it is reported in-band.
-
-    By the time the read fails the status line has already gone out. Listing it
-    inside the archive is the only honest option left — and the manifest keeps
-    describing exactly what the archive contains.
-    """
-    (data_dir / "images" / f"{DOG_ID}.jpg").write_bytes(b"present")
-
-    response = client.post("/api/export/images", json={"ids": [DOG_ID, SLIDE_ID]})
-
-    assert response.status_code == status.HTTP_200_OK
-    with _archive(response.content) as archive:
-        assert sorted(archive.namelist()) == [f"{DOG_ID}.jpg", "manifest.csv", "skipped.csv"]
-        assert SLIDE_ID in archive.read("skipped.csv").decode()
-        assert [row["id"] for row in _csv_rows(archive.read("manifest.csv").decode())] == [DOG_ID]
-
-
-def test_an_oversized_archive_is_refused_before_any_body(
-    client: TestClient, written_images: dict[str, bytes], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The cap is a status code, not a truncation.
-
-    Once a streaming response has started there is no way to turn a problem into
-    a 413, and a silently short archive is the worst outcome available — it
-    looks exactly like a complete one.
-    """
-    monkeypatch.setenv("FLICKR8K_MAX_ARCHIVE_IMAGES", "1")
-    get_settings.cache_clear()
-    try:
-        with TestClient(create_app()) as capped:
-            response = capped.post("/api/export/images", json={})
-    finally:
-        get_settings.cache_clear()
-
-    assert response.status_code == status.HTTP_413_CONTENT_TOO_LARGE
-    assert "3" in response.json()["detail"]
-
-
-def test_the_archive_declares_its_failure_mode_in_the_schema(client: TestClient) -> None:
-    """413 is in the OpenAPI document, or the client has no contract for it."""
-    schema = client.get("/openapi.json").json()
-
-    assert "413" in schema["paths"]["/api/export/images"]["post"]["responses"]

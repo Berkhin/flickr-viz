@@ -530,40 +530,6 @@ def data_dir(tmp_path: Path) -> Path:
     return tmp_path
 
 
-#: Body of every fixture JPEG. Not a real image — nothing decodes these; the
-#: archive endpoint copies bytes through verbatim. Distinct per file so a test
-#: can assert the right bytes landed under the right name.
-def _image_bytes(file_name: str) -> bytes:
-    """Return deterministic placeholder content for one fixture image."""
-    return f"JPEG-{file_name}".encode()
-
-
-@pytest.fixture
-def written_images(data_dir: Path, image_rows: list[dict[str, Any]]) -> dict[str, bytes]:
-    """Write a real file for each fixture row, for the archive endpoint.
-
-    The ``data_dir`` fixture deliberately leaves ``images/`` empty, because no
-    other test touches the filesystem. The ZIP endpoint is the first that reads
-    it, so these tests need actual bytes on disk. They are read per request
-    rather than at startup, so this fixture composes with ``client`` in any
-    order.
-
-    Args:
-        data_dir: The temporary data layout.
-        image_rows: Rows the table serves, whose ``file_name`` values are used.
-
-    Returns:
-        The written content, keyed by file name.
-    """
-    written: dict[str, bytes] = {}
-    for row in image_rows:
-        file_name = str(row["file_name"])
-        payload = _image_bytes(file_name)
-        (data_dir / "images" / file_name).write_bytes(payload)
-        written[file_name] = payload
-    return written
-
-
 #: Positions for the fixture rows, as ``scripts/project.py`` would write them.
 #: Deliberately spread across quadrants so a test can tell them apart by sign.
 PROJECTION_POSITIONS: Final[dict[str, list[float]]] = {

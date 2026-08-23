@@ -48,7 +48,7 @@ and no network access after the one-time ingestion step.
 | **Collections** | Re-partition the corpus into your own named groups. Move a rectangle lassoed on the map, a multi-selection in the grid, one image from the inspector — or **everything matching the active filter**, in one action, which is the only practical way to quarantine a set like "the 200 weakest captions" that is scattered across the whole embedding cloud. `split` stays immutable ground truth and is shown beside the collection wherever they differ |
 | **Import** | Paste or upload a list of ids — a training run's 400 failure cases — straight into a collection, and be told which of them are not in this corpus |
 | **Provenance** | Each collection records how its most recent batch was made: by hand, by import, or by a filter — with the filter itself stored, so the partition can be re-derived rather than merely inspected |
-| **Export** | The current view, a search ranking (with scores), a grid selection, or a region on the map → CSV or JSONL manifest, or a ZIP of the original JPEGs. `scripts/export_split.py` writes the whole partition as a `splits.json`/`.csv` a training script can read |
+| **Export** | The current view, a search ranking (with scores), a grid selection, or a region on the map → CSV or JSONL manifest. `scripts/export_split.py` writes the whole partition as a `splits.json`/`.csv` a training script can read |
 | **Corpus statistics** | Total image count and per-split breakdown — with every quality figure reported **twice**, against the dataset's partition and against yours, so acting on a finding and measuring the effect are the same loop |
 
 The map is what makes the browsing features worth having: a filter or a query stops being
@@ -360,7 +360,6 @@ default — **no configuration is required to run**.
 | `POST` | `/api/search` | CLIP search by text **or** by example image; body carries exactly one of `query` / `image_id` |
 | `GET` | `/api/projection` | Every image's 2-D position, its split, and whether it matches the filter |
 | `POST` | `/api/export` | CSV or JSONL manifest of a selection, a ranking, or the filtered slice |
-| `POST` | `/api/export/images` | The same selection as a ZIP of original JPEGs, manifest inside; `413` above the cap |
 | `GET` | `/api/collections` | Every collection with its current size, built-ins first |
 | `POST` | `/api/collections` | Create a collection; `409` on a duplicate name |
 | `PATCH` | `/api/collections/{id}` | Rename one; `403` for a built-in |
@@ -526,11 +525,11 @@ is good" rather than as a ranking.
 
 ## Scope and honest status
 
-**Automated:** 175 pytest cases in `backend/tests/` cover the HTTP contract — stats,
+**Automated:** 170 pytest cases in `backend/tests/` cover the HTTP contract — stats,
 pagination windows and bounds, caption retrieval, `404`/`422`/`413` handling, search by text
 and by example, filtering including the quality flags and collections, collection CRUD,
-moves by id *and* by filter, provenance and its schema migration, export in both formats plus
-the ZIP archive, the projection endpoint with and without an artefact, payload validation,
+moves by id *and* by filter, provenance and its schema migration, export in both formats,
+the projection endpoint with and without an artefact, payload validation,
 and the `normalize_embeddings` invariant that silently skews every ranking if it is ever
 dropped. `test_export_split.py` is the one module below the HTTP boundary, covering the
 offline partition export's join, its renderers and its idempotence check.
@@ -582,10 +581,10 @@ path-traversal rejection and CORS preflight, which sit in middleware the test cl
 bypasses), and the UI was driven in headless Chrome over the Chrome DevTools Protocol —
 grid, filters, the quality flags, the map's render, pan/zoom, hover preview, rectangle
 selection, search highlighting, the inspector's data-quality panel, search by example, and
-both export formats. The collection overlay and the ZIP archive were exercised the same way
-against the real index — 200 images moved, the splits verified unmoved, the compound
-predicate confirmed as a working vector pre-filter, a 26 MB archive checked for CRC and
-manifest, and the over-cap refusal confirmed to return `413` before any body.
+both export formats. The collection overlay was exercised the same way against the real
+index — 200 images moved, the splits verified unmoved, the compound predicate confirmed as a
+working vector pre-filter, and the over-cap refusal confirmed to return `413` before any
+images were reassigned.
 
 **Deliberate design limits, stated because they are easy to misread:**
 

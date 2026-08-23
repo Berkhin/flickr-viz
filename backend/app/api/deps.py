@@ -20,7 +20,6 @@ from app.models.domain import CollectionSelection, ImageFilter, QualityFlag
 from app.models.schemas import CaptionNeedle, CollectionId, SplitName
 from app.repositories.analysis_repository import AnalysisRepository
 from app.repositories.collection_repository import CollectionRepository
-from app.services.archive_service import ArchiveService
 from app.services.collection_service import CollectionService
 from app.services.dataset_service import DatasetService
 from app.services.export_service import ExportService
@@ -270,20 +269,6 @@ def get_export_service(resources: ResourcesDep) -> ExportService:
     )
 
 
-def get_archive_service(resources: ResourcesDep) -> ArchiveService:
-    """Build the ZIP archive service for this request.
-
-    Composed from the export service so that "the current selection" means
-    exactly the same four modes it does for the manifest endpoint.
-    """
-    return ArchiveService(
-        export_service=get_export_service(resources),
-        repository=resources.image_repository,
-        images_dir=resources.settings.images_dir,
-        max_images=resources.settings.max_archive_images,
-    )
-
-
 def get_projection_service(resources: ResourcesDep) -> ProjectionService:
     """Build the projection service for this request.
 
@@ -301,5 +286,4 @@ CollectionServiceDep = Annotated[CollectionService, Depends(get_collection_servi
 DatasetServiceDep = Annotated[DatasetService, Depends(get_dataset_service)]
 SearchServiceDep = Annotated[SearchService, Depends(get_search_service)]
 ExportServiceDep = Annotated[ExportService, Depends(get_export_service)]
-ArchiveServiceDep = Annotated[ArchiveService, Depends(get_archive_service)]
 ProjectionServiceDep = Annotated[ProjectionService, Depends(get_projection_service)]

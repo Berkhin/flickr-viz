@@ -45,29 +45,6 @@ class DatasetUnavailableError(Flickr8kError):
     """
 
 
-class ArchiveTooLargeError(Flickr8kError):
-    """The requested ZIP would hold more images than the configured ceiling.
-
-    Raised *before* the response starts. Once a streaming response has begun
-    there is no way to turn a problem into a status code, and a silently
-    truncated archive is worse than a refused one.
-    """
-
-    def __init__(self, count: int, maximum: int) -> None:
-        """Record both numbers so the message can name them.
-
-        Args:
-            count: Images the selection would contain.
-            maximum: Configured ceiling.
-        """
-        super().__init__(
-            f"The selection holds {count} images, above the archive limit of {maximum}. "
-            "Narrow the filter or select fewer images."
-        )
-        self.count = count
-        self.maximum = maximum
-
-
 class CollectionNotFoundError(Flickr8kError):
     """No collection with the requested id exists in the overlay store."""
 

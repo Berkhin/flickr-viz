@@ -3,7 +3,7 @@
 import { useMutation, type UseMutationResult } from '@tanstack/react-query'
 
 import type { ImageFilter } from '@/features/filters/image-filter'
-import { exportImageArchive, exportImages } from '@/lib/api-client'
+import { exportImages } from '@/lib/api-client'
 import type { ExportFormat } from '@/types/api'
 
 export type ExportScope = {
@@ -76,29 +76,6 @@ export function useExport(scope: ExportScope): UseMutationResult<void, Error, Ex
         similarToImageId: scope.similarToImageId,
       })
       saveBlob(blob, exportFileName(scope, format))
-    },
-  })
-}
-
-/**
- * Fetch and save the images themselves, as a ZIP.
- *
- * Separate from {@link useExport} rather than a third `ExportFormat`: the
- * formats enum describes manifest shapes, and a ZIP of JPEGs is a different
- * kind of thing that the backend serves from its own endpoint. A selection over
- * the archive ceiling fails with a 413 before any bytes arrive, so the error
- * surfaces here as a rejected mutation rather than as a short file.
- */
-export function useImageArchive(scope: ExportScope): UseMutationResult<void, Error, void> {
-  return useMutation({
-    mutationFn: async () => {
-      const blob = await exportImageArchive({
-        filter: scope.filter,
-        ids: scope.ids,
-        query: scope.query,
-        similarToImageId: scope.similarToImageId,
-      })
-      saveBlob(blob, exportFileName(scope, 'zip'))
     },
   })
 }

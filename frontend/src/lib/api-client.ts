@@ -301,38 +301,6 @@ export function exportImages(
   })
 }
 
-/**
- * Download the selected images themselves, as a ZIP.
- *
- * Same four selection modes as {@link exportImages}; the difference is the
- * payload. The backend refuses a selection above its archive ceiling with a
- * 413 *before* sending any bytes, which surfaces here as an `ApiError` rather
- * than as a truncated file.
- */
-export function exportImageArchive(
-  params: {
-    filter: ImageFilter
-    ids?: readonly string[]
-    query?: string
-    similarToImageId?: string
-    limit?: number
-  },
-  signal?: AbortSignal,
-): Promise<Blob> {
-  const body: Record<string, unknown> = { ...filterRequestFields(params.filter) }
-  if (params.ids !== undefined && params.ids.length > 0) body.ids = [...params.ids]
-  if (params.query !== undefined && params.query.length > 0) body.query = params.query
-  if (params.similarToImageId !== undefined) body.image_id = params.similarToImageId
-  if (params.limit !== undefined) body.limit = params.limit
-
-  return requestBlob('/export/images', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-    signal,
-  })
-}
-
 /** List every collection with its current size, built-ins first. */
 export function fetchCollections(signal?: AbortSignal): Promise<Collection[]> {
   return request<Collection[]>('/collections', { signal })

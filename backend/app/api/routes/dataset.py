@@ -36,21 +36,19 @@ router = APIRouter(prefix="/dataset", tags=["dataset"])
 async def get_dataset_stats(
     service: DatasetServiceDep,
     resources: ResourcesDep,
-    settings: SettingsDep,
 ) -> DatasetStatsResponse:
     """Return the corpus counts, plus what the client needs to render controls.
 
-    The availability flags and the archive ceiling ride along here rather than
-    living on their own endpoint so the client learns them in a request it
-    already makes on load, and can render the navigation and the download button
-    correctly the first time instead of discovering a limit through a failure.
+    The availability flags ride along here rather than living on their own
+    endpoint so the client learns them in a request it already makes on load,
+    and can render the navigation correctly the first time instead of
+    discovering a missing artefact through an empty view.
     """
     stats = await service.get_stats()
     return DatasetStatsResponse.from_domain(
         stats,
         projection_available=resources.projection_repository is not None,
         analysis_available=resources.analysis_repository is not None,
-        max_archive_images=settings.max_archive_images,
     )
 
 

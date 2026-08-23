@@ -124,11 +124,6 @@ CollectionName = Annotated[
 #: push that total over. See :class:`~app.exceptions.CollectionMoveTooLargeError`.
 MAX_COLLECTION_MOVE_IMAGES: Final = 8000
 
-#: Ceiling on a ZIP download. Roughly 8 000 Flickr8k JPEGs at a few hundred KB
-#: each is about a gigabyte; this keeps a mis-click from starting that. The
-#: effective value is ``Settings.max_archive_images``, which this bounds.
-MAX_ARCHIVE_IMAGES: Final = 8000
-
 
 def _build_image_url(file_name: str, images_url_prefix: str) -> str:
     """Compose the browser-facing URL for a stored image.
@@ -351,13 +346,6 @@ class DatasetStatsResponse(_ApiModel):
         description="Whether the data-quality artefact exists. Gates the quality filters the "
         "same way projection_available gates the map."
     )
-    max_archive_images: int = Field(
-        description="Largest ZIP the archive endpoint will build. Not a statistic — it rides "
-        "here with the two availability flags because it is the same kind of fact: something "
-        "the client must know to decide what to offer, learned in a request it already makes. "
-        "Without it the download button can only guess, and guessing low means promising a "
-        "file the server answers with 413."
-    )
     near_duplicate_images: int | None = Field(
         default=None, description="Images appearing in at least one near-duplicate pair."
     )
@@ -390,7 +378,6 @@ class DatasetStatsResponse(_ApiModel):
         *,
         projection_available: bool,
         analysis_available: bool,
-        max_archive_images: int,
     ) -> DatasetStatsResponse:
         """Map internal statistics onto their wire representation."""
         return cls(
@@ -399,7 +386,6 @@ class DatasetStatsResponse(_ApiModel):
             images_by_collection=stats.images_by_collection,
             projection_available=projection_available,
             analysis_available=analysis_available,
-            max_archive_images=max_archive_images,
             near_duplicate_images=stats.near_duplicate_images,
             cross_split_duplicate_pairs=stats.cross_split_duplicate_pairs,
             cross_collection_duplicate_pairs=stats.cross_collection_duplicate_pairs,
@@ -602,7 +588,7 @@ class SearchResponse(_ApiModel):
 
 
 class _SelectionRequest(_CorpusFilterFields):
-    """The corpus selection shared by the manifest and archive endpoints.
+    """The corpus selection a manifest export is built from.
 
     Three mutually exclusive sources, in precedence order:
 
@@ -615,10 +601,10 @@ class _SelectionRequest(_CorpusFilterFields):
     an explicit id list: the user picked those images, and quietly dropping some
     of them because a filter moved underneath would be a surprise.
 
-    Extracted as a base because ``POST /export`` and ``POST /export/images``
-    answer the same question — "which images?" — and differ only in what they
-    emit. Two copies of these fields would be two places for the precedence
-    rules to drift apart.
+    Kept as a base rather than folded into :class:`ExportRequest`: the
+    precedence rules above are about *which images*, not about what is emitted,
+    and separating them leaves one place to change if a second consumer of the
+    same selection appears.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -663,22 +649,6 @@ class ExportRequest(_SelectionRequest):
     format: ExportFormat = Field(
         default="csv",
         description="csv for spreadsheets and pandas; jsonl to keep captions as a list.",
-    )
-
-
-class ImageArchiveRequest(_SelectionRequest):
-    """The same selection, delivered as a ZIP of the original JPEGs.
-
-    Adds no fields — only a tighter ceiling on the ranked mode. Verified against
-    the installed pydantic 2.13.4 that a subclass may override an inherited
-    field's default and that its own bound is re-applied.
-    """
-
-    limit: int = Field(
-        default=DEFAULT_EXPORT_ROWS,
-        ge=1,
-        le=MAX_ARCHIVE_IMAGES,
-        description="Row ceiling for a ranked archive. Ignored by the other two modes.",
     )
 
 

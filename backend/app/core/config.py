@@ -37,9 +37,6 @@ class Settings(BaseSettings):
             artefacts above this one is written by the API and created on first
             open, so its absence is a fresh install rather than a missing
             capability.
-        max_archive_images: Ceiling on how many images one ZIP download may
-            contain. Roughly 8 000 JPEGs at a few hundred KB each is about a
-            gigabyte, which is not a response to start streaming by accident.
         max_collection_overrides: Ceiling on how many images may sit in a
             collection other than their own split, in total across the store —
             not per move, which bounds nothing, since the same total is
@@ -91,7 +88,6 @@ class Settings(BaseSettings):
     analysis_file_name: str = "analysis.json"
     collections_db_file_name: str = "collections.db"
 
-    max_archive_images: int = 2000
     max_collection_overrides: int = 1000
 
     clip_model_id: str = "clip-ViT-B-32"
