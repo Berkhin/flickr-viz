@@ -22,13 +22,34 @@ import { useCollections } from '@/features/collections/useCollections'
 import { withoutCollection, type ImageFilter } from '@/features/filters/image-filter'
 import { useDatasetStats } from '@/features/stats/useDatasetStats'
 import { MAX_COLLECTION_NAME_LENGTH } from '@/lib/api-client'
-import type { Collection, CollectionCaptionRecall } from '@/types/api'
+import { ImportIdsForm } from '@/features/collections/ImportIdsForm'
+import type { Collection, CollectionCaptionRecall, CollectionProvenance } from '@/types/api'
 
 type CollectionManagerDialogProps = {
   open: boolean
   onOpenChange: (open: boolean) => void
   filter: ImageFilter
   onChange: (filter: ImageFilter) => void
+}
+
+/**
+ * Spell out one collection's provenance for its tooltip.
+ *
+ * The `filter` case is the one that earns the field: "32 images, because of the
+ * cross-split-duplicate flag" can be re-derived three weeks later, where "32
+ * images" cannot. The stored detail is compact JSON, shown verbatim — it is the
+ * request that produced the set, and prettifying it into prose would lose the
+ * property that you can paste it back.
+ */
+function describeProvenance(provenance: CollectionProvenance): string {
+  const when = `Last changed ${new Date(provenance.moved_at).toLocaleString()}.`
+  if (provenance.origin === 'filter') {
+    return `Populated from a filter: ${provenance.detail ?? '{}'}. ${when}`
+  }
+  if (provenance.origin === 'import') {
+    return `Populated from an imported list of ids. ${when}`
+  }
+  return `Images were picked by hand or selected on the map. ${when}`
 }
 
 type CollectionRowProps = {
@@ -88,6 +109,14 @@ function CollectionRow({
           <span className="font-mono text-xs tabular-nums text-muted-foreground">
             {collection.size.toLocaleString()}
           </span>
+          {collection.provenance !== null && (
+            <span
+              className="rounded-full border border-border px-2 py-0.5 text-xs text-muted-foreground"
+              title={describeProvenance(collection.provenance)}
+            >
+              {collection.provenance.origin}
+            </span>
+          )}
           {collection.kind === 'builtin' ? (
             <span className="text-xs text-muted-foreground">dataset split</span>
           ) : (
@@ -224,17 +253,20 @@ export function CollectionManagerDialog({
         {status === 'pending' && <Skeleton className="h-32 w-full" />}
         {status === 'error' && <ErrorNotice title="Could not load collections" error={error} />}
         {status === 'success' && (
-          <ul className="max-h-72 overflow-y-auto">
-            {data.map((collection) => (
-              <CollectionRow
-                key={collection.id}
-                collection={collection}
-                recall={stats?.caption_recall_by_collection?.[collection.id]}
-                onDelete={handleDelete}
-                deleting={remove.isPending}
-              />
-            ))}
-          </ul>
+          <>
+            <ul className="max-h-64 overflow-y-auto">
+              {data.map((collection) => (
+                <CollectionRow
+                  key={collection.id}
+                  collection={collection}
+                  recall={stats?.caption_recall_by_collection?.[collection.id]}
+                  onDelete={handleDelete}
+                  deleting={remove.isPending}
+                />
+              ))}
+            </ul>
+            <ImportIdsForm collections={data} />
+          </>
         )}
       </DialogContent>
     </Dialog>

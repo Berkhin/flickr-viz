@@ -48,7 +48,12 @@ from app.exceptions import (
     CollectionNotFoundError,
     DuplicateCollectionNameError,
 )
-from app.models.domain import Collection, CollectionOverlay
+from app.models.domain import (
+    Collection,
+    CollectionOrigin,
+    CollectionOverlay,
+    CollectionProvenance,
+)
 
 LOGGER: Final = logging.getLogger(__name__)
 
@@ -80,9 +85,15 @@ _BUILTIN: Final = "builtin"
 #: Kind marker for a collection the user created.
 _USER: Final = "user"
 
+#: Default origin, and the value backfilled onto rows written before the column
+#: existed. Honest for those: they were all hand-picked or lassoed, because the
+#: filter and import channels did not exist yet.
+_DEFAULT_ORIGIN: Final = "manual"
+
 #: Schema. Applied on every open; every statement is ``IF NOT EXISTS`` so this
-#: doubles as the migration for an existing file.
-_SCHEMA: Final = """
+#: doubles as the migration for an existing file. Columns added *after* a store
+#: was first created cannot be expressed that way — see ``_ADDED_COLUMNS``.
+_SCHEMA: Final = f"""
 CREATE TABLE IF NOT EXISTS collections (
   id         TEXT PRIMARY KEY,
   name       TEXT NOT NULL,
@@ -95,16 +106,57 @@ CREATE UNIQUE INDEX IF NOT EXISTS collections_name_unique
 CREATE TABLE IF NOT EXISTS image_collection (
   image_id      TEXT PRIMARY KEY,
   collection_id TEXT NOT NULL REFERENCES collections (id) ON DELETE CASCADE,
-  moved_at      TEXT NOT NULL
+  moved_at      TEXT NOT NULL,
+  origin        TEXT NOT NULL DEFAULT '{_DEFAULT_ORIGIN}'
+                CHECK (origin IN ('manual', 'filter', 'import')),
+  origin_detail TEXT
 );
 CREATE INDEX IF NOT EXISTS image_collection_by_collection
   ON image_collection (collection_id);
 """
 
+#: Columns added to ``image_collection`` after the store shipped, with the
+#: definition to add them with.
+#:
+#: SQLite has **no** ``ALTER TABLE … ADD COLUMN IF NOT EXISTS`` — verified
+#: against the engine bundled with this Python 3.12.13 (SQLite 3.53.1), where it
+#: is a syntax error near ``EXISTS``. So the ``IF NOT EXISTS`` trick the rest of
+#: the schema relies on cannot be used here, and the migration is guarded by
+#: reading ``PRAGMA table_info`` instead. Also verified there: a plain
+#: ``ADD COLUMN … NOT NULL DEFAULT 'manual'`` succeeds on a populated table and
+#: backfills the existing rows, so an existing ``collections.db`` keeps working
+#: and its pre-provenance assignments read as ``manual``.
+_ADDED_COLUMNS: Final[tuple[tuple[str, str], ...]] = (
+    ("origin", f"TEXT NOT NULL DEFAULT '{_DEFAULT_ORIGIN}'"),
+    ("origin_detail", "TEXT"),
+)
+
 
 def _now() -> str:
     """Return the current instant as an ISO-8601 UTC string."""
     return datetime.now(UTC).isoformat()
+
+
+def _as_origin(value: str) -> CollectionOrigin:
+    """Narrow a stored origin string to the domain literal.
+
+    The ``CHECK`` constraint already restricts what can be written, but a store
+    migrated from a build without it could in principle hold anything. An
+    unrecognised value reads as ``manual`` rather than raising: the provenance
+    is a label on a listing, not something a request depends on, and failing the
+    whole collection list over it would be the wrong trade.
+
+    Args:
+        value: The ``origin`` column as stored.
+
+    Returns:
+        The matching literal, or ``manual``.
+    """
+    if value == "filter":
+        return "filter"
+    if value == "import":
+        return "import"
+    return "manual"
 
 
 class CollectionRepository:
@@ -142,9 +194,31 @@ class CollectionRepository:
             # connection is not merely wasteful — see the note on _connect.
             connection.execute(f"PRAGMA journal_mode = {_JOURNAL_MODE}")
             connection.executescript(_SCHEMA)
+            repository._add_missing_columns(connection)
             repository._seed_builtins(connection, builtin_splits)
         LOGGER.info("Collection store ready at %s", path)
         return repository
+
+    @staticmethod
+    def _add_missing_columns(connection: sqlite3.Connection) -> None:
+        """Bring an older ``image_collection`` table up to the current schema.
+
+        ``CREATE TABLE IF NOT EXISTS`` is a no-op on a store that already has
+        the table, so columns added later never arrive that way, and SQLite
+        offers no ``ADD COLUMN IF NOT EXISTS`` to lean on (see
+        ``_ADDED_COLUMNS``). Reading the current column list and adding what is
+        missing is idempotent in the same way the rest of the schema is.
+
+        Args:
+            connection: Open connection, inside a transaction.
+        """
+        present = {row["name"] for row in connection.execute("PRAGMA table_info(image_collection)")}
+        for column, definition in _ADDED_COLUMNS:
+            if column in present:
+                continue
+            # The column name and definition are module constants, never input.
+            connection.execute(f"ALTER TABLE image_collection ADD COLUMN {column} {definition}")
+            LOGGER.info("Migrated collection store: added image_collection.%s", column)
 
     def _connect(self) -> sqlite3.Connection:
         """Open a short-lived connection with the pragmas this schema needs.
@@ -193,7 +267,8 @@ class CollectionRepository:
             sizes: Row count per collection id. Missing keys count as zero.
 
         Returns:
-            Built-in collections first, each group ordered by name.
+            Built-in collections first, each group ordered by name, each
+            carrying the provenance of its most recent assignment.
         """
         with self._connect() as connection:
             rows = connection.execute(
@@ -202,15 +277,48 @@ class CollectionRepository:
                 # stable by name.
                 "SELECT id, name, kind FROM collections ORDER BY kind, name COLLATE NOCASE"
             ).fetchall()
+            provenance = self._read_provenance(connection)
         return [
             Collection(
                 id=row["id"],
                 name=row["name"],
                 kind=_BUILTIN if row["kind"] == _BUILTIN else _USER,
                 size=sizes.get(row["id"], 0),
+                provenance=provenance.get(row["id"]),
             )
             for row in rows
         ]
+
+    @staticmethod
+    def _read_provenance(connection: sqlite3.Connection) -> dict[str, CollectionProvenance]:
+        """Read the most recent assignment into each collection.
+
+        The bare ``origin`` and ``origin_detail`` columns alongside
+        ``MAX(moved_at)`` are SQLite's documented min/max special case: with
+        exactly one such aggregate, the bare columns take their values from the
+        row that produced it. Verified against the engine bundled with this
+        Python 3.12.13 (SQLite 3.53.1) rather than assumed — in any other
+        engine this would be an unspecified row.
+
+        Args:
+            connection: Open connection.
+
+        Returns:
+            Collection id to its latest provenance, omitting collections that
+            have never had anything moved into them.
+        """
+        rows = connection.execute(
+            "SELECT collection_id, origin, origin_detail, MAX(moved_at) AS moved_at "
+            "FROM image_collection GROUP BY collection_id"
+        ).fetchall()
+        return {
+            row["collection_id"]: CollectionProvenance(
+                origin=_as_origin(row["origin"]),
+                detail=row["origin_detail"],
+                moved_at=row["moved_at"],
+            )
+            for row in rows
+        }
 
     def create(self, name: str) -> str:
         """Create a user collection.
@@ -277,7 +385,13 @@ class CollectionRepository:
             self._require_user_collection(connection, collection_id)
             connection.execute("DELETE FROM collections WHERE id = ?", (collection_id,))
 
-    def move_images(self, collection_id: str, image_ids: Sequence[str]) -> int:
+    def move_images(
+        self,
+        collection_id: str,
+        image_ids: Sequence[str],
+        origin: CollectionOrigin = "manual",
+        origin_detail: str | None = None,
+    ) -> int:
         """Move images into a collection, overriding any current assignment.
 
         Moving an image into the built-in collection matching its **own** split
@@ -291,6 +405,9 @@ class CollectionRepository:
             collection_id: Destination collection.
             image_ids: Images to move. Ids not in the index must be filtered out
                 by the caller — this layer does not know what the index holds.
+            origin: How this batch was selected.
+            origin_detail: The filter that selected it, serialised, when
+                ``origin`` is ``filter``. Stored verbatim and never parsed here.
 
         Returns:
             How many rows were written.
@@ -304,11 +421,16 @@ class CollectionRepository:
         with self._connect() as connection:
             self._require_collection(connection, collection_id)
             connection.executemany(
-                "INSERT INTO image_collection (image_id, collection_id, moved_at) "
-                "VALUES (?, ?, ?) "
+                "INSERT INTO image_collection "
+                "(image_id, collection_id, moved_at, origin, origin_detail) "
+                "VALUES (?, ?, ?, ?, ?) "
                 "ON CONFLICT (image_id) DO UPDATE SET collection_id = excluded.collection_id, "
-                "moved_at = excluded.moved_at",
-                [(image_id, collection_id, moved_at) for image_id in image_ids],
+                "moved_at = excluded.moved_at, origin = excluded.origin, "
+                "origin_detail = excluded.origin_detail",
+                [
+                    (image_id, collection_id, moved_at, origin, origin_detail)
+                    for image_id in image_ids
+                ],
             )
         return len(image_ids)
 

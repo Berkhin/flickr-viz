@@ -111,6 +111,21 @@ alternative is a per-mutation matrix of which keys a given change can reach, whi
 stale the first time someone adds a field. `useCollectionMutations` says so in a comment,
 because it reads like something to optimise away and is not.
 
+**Import goes through the move endpoint, and its report is the feature.** The manager dialog
+takes a pasted or uploaded id list and posts it as an ordinary move with `origin: 'import'` —
+inventing a second write path for the same operation would be two places for the overlay
+semantics to drift. `parseImageIdList` splits on whitespace, commas and semicolons, strips the
+quotes a CSV writer adds, collapses repeats, and separates tokens that cannot be an image id
+so one of them cannot `422` the whole batch. What comes back is rendered rather than
+swallowed: `moved`, `unchanged`, and — the one that matters — `unknown`, because "37 of your
+400 ids are not in this corpus" is the reason someone imports a list in the first place. The
+parser is the second unit-tested module.
+
+**Provenance is a label on the row, and the filter case is why it exists.** Each collection
+shows how its most recent batch was made — `manual`, `filter` or `import` — with the stored
+filter JSON verbatim in the tooltip. Verbatim rather than prettified into prose: it is the
+request that produced the set, and you can paste it back.
+
 **Deleting a filtered-on collection prunes the filter at the mutation site.** The manager
 dialog's delete handler drops the id via `onChange`, rather than a `useEffect` watching for
 ids that stopped resolving. The component already knows exactly which id disappeared;

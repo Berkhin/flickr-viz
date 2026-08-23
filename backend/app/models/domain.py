@@ -31,6 +31,16 @@ QualityFlag = Literal["near-duplicate", "cross-split-duplicate", "weak-captions"
 #: created through the API.
 CollectionKind = Literal["builtin", "user"]
 
+#: How an image came to be in the collection it is in. Recorded per assignment,
+#: because a partition without a recorded reason is not reproducible — three
+#: weeks later, 32 images in a "quarantine" collection say nothing about the
+#: flag and threshold that put them there.
+#:
+#: ``manual`` — picked by hand, or lassoed on the map.
+#: ``filter`` — everything matching a filter, which is stored alongside.
+#: ``import`` — pasted or uploaded as a list of ids from outside the tool.
+CollectionOrigin = Literal["manual", "filter", "import"]
+
 
 @dataclass(frozen=True, slots=True)
 class ImageAnalysis:
@@ -136,6 +146,32 @@ class CollectionCaptionRecall:
 
 
 @dataclass(frozen=True, slots=True)
+class CollectionProvenance:
+    """How a collection last came to hold what it holds.
+
+    The **most recent** assignment into it, not a full history. That is the
+    question worth answering cheaply — "where did this set come from?" — and it
+    is right for the way collections are actually populated: one filter, one
+    import, one lasso. A collection built up over several batches reports the
+    last of them, which is stated rather than implied.
+
+    Attributes:
+        origin: Whether the last batch was picked by hand, matched by a filter,
+            or imported as a list of ids.
+        detail: The filter that matched them, serialised as compact JSON, for
+            ``filter``; ``None`` otherwise. This is the field that makes a
+            partition reproducible: "32 images, cross-split-duplicate flag"
+            can be re-derived, "32 images" cannot.
+        moved_at: ISO-8601 UTC instant of that batch. Written since the store
+            existed and, until now, exposed by no endpoint.
+    """
+
+    origin: CollectionOrigin
+    detail: str | None
+    moved_at: str
+
+
+@dataclass(frozen=True, slots=True)
 class Collection:
     """One partition of the corpus as the researcher sees it.
 
@@ -146,12 +182,16 @@ class Collection:
         name: Display name. Unique case-insensitively across both kinds.
         kind: Whether this mirrors a dataset split or was created by the user.
         size: How many images currently sit in it, overrides applied.
+        provenance: Where its most recent members came from, or ``None`` when
+            nothing has ever been moved into it — which is the normal state of
+            a built-in nobody has touched.
     """
 
     id: str
     name: str
     kind: CollectionKind
     size: int
+    provenance: CollectionProvenance | None = None
 
 
 @dataclass(frozen=True, slots=True)

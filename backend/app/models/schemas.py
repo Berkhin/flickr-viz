@@ -13,7 +13,7 @@ literals buried in ``Field`` calls, so the limits are greppable and stated once.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Annotated, Final, Self
+from typing import Annotated, Final, Literal, Self
 from urllib.parse import quote
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
@@ -23,6 +23,8 @@ from app.models.domain import (
     Collection,
     CollectionCaptionRecall,
     CollectionKind,
+    CollectionOrigin,
+    CollectionProvenance,
     DatasetStats,
     ExportFormat,
     ImageAnalysis,
@@ -678,6 +680,30 @@ class ImageArchiveRequest(_SelectionRequest):
     )
 
 
+class CollectionProvenanceResponse(_ApiModel):
+    """Where a collection's most recent members came from."""
+
+    origin: CollectionOrigin = Field(
+        description="manual for a hand-picked or lassoed batch, filter for everything matching "
+        "a filter, import for a pasted or uploaded id list."
+    )
+    detail: str | None = Field(
+        description="The filter that matched them, as compact JSON, when origin is filter. This "
+        "is what makes the partition reproducible: 32 images with a recorded "
+        '{"quality_flag": "cross-split-duplicate"} can be re-derived; 32 images cannot.'
+    )
+    moved_at: str = Field(description="ISO-8601 UTC instant of that batch.")
+
+    @classmethod
+    def from_domain(cls, provenance: CollectionProvenance) -> CollectionProvenanceResponse:
+        """Map internal provenance onto its wire representation."""
+        return cls(
+            origin=provenance.origin,
+            detail=provenance.detail,
+            moved_at=provenance.moved_at,
+        )
+
+
 class CollectionResponse(_ApiModel):
     """One partition of the corpus as the researcher sees it."""
 
@@ -691,6 +717,11 @@ class CollectionResponse(_ApiModel):
         "collections can be renamed or deleted."
     )
     size: int = Field(description="Images currently in this collection, overrides applied.")
+    provenance: CollectionProvenanceResponse | None = Field(
+        default=None,
+        description="How its most recent members got here. Null when nothing has ever been "
+        "moved into it, which is the normal state of an untouched built-in.",
+    )
 
     @classmethod
     def from_domain(cls, collection: Collection) -> CollectionResponse:
@@ -700,6 +731,11 @@ class CollectionResponse(_ApiModel):
             name=collection.name,
             kind=collection.kind,
             size=collection.size,
+            provenance=(
+                None
+                if collection.provenance is None
+                else CollectionProvenanceResponse.from_domain(collection.provenance)
+            ),
         )
 
 
@@ -730,6 +766,21 @@ class CollectionMoveFilter(_CorpusFilterFields):
 
     model_config = ConfigDict(extra="forbid")
 
+    def describe(self) -> str:
+        """Render the filter as the provenance record for this move.
+
+        Compact JSON of only the fields the caller actually set, so a stored
+        provenance reads ``{"quality_flag":"cross-split-duplicate"}`` rather than
+        a wall of empty lists. Serialised from the *request* rather than from
+        the resolved :class:`~app.models.domain.ImageFilter`, because by then a
+        quality flag has been expanded into the ids it happened to mean today —
+        and the reproducible record is the flag, not the ids.
+
+        Returns:
+            A JSON object string, ``{}`` for a filter that narrows nothing.
+        """
+        return self.model_dump_json(exclude_defaults=True)
+
 
 class CollectionMoveRequest(_ApiModel):
     """Images to move into a collection, named either explicitly or by filter.
@@ -755,6 +806,12 @@ class CollectionMoveRequest(_ApiModel):
         default=None,
         description="Move every image matching this filter instead of naming them. "
         "Resolved server-side, so the set moved is the set the same filter lists.",
+    )
+    origin: Literal["manual", "import"] = Field(
+        default="manual",
+        description="How the ids were chosen, recorded as the batch's provenance. Only "
+        "meaningful with 'ids': a filter-driven move records 'filter' and the filter itself. "
+        "The client has to say, because a pasted list and a lassoed one arrive identically.",
     )
 
     @model_validator(mode="after")

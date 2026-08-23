@@ -18,7 +18,7 @@ from functools import partial
 import anyio.to_thread
 
 from app.exceptions import CollectionMoveTooLargeError, CollectionNotFoundError
-from app.models.domain import Collection, CollectionOverlay, ImageFilter
+from app.models.domain import Collection, CollectionOrigin, CollectionOverlay, ImageFilter
 from app.repositories.collection_repository import CollectionRepository
 from app.repositories.image_repository import ImageRepository
 
@@ -137,7 +137,7 @@ class CollectionService:
         await anyio.to_thread.run_sync(self._collections.delete, collection_id)
 
     async def move_matching(
-        self, collection_id: str, image_filter: ImageFilter
+        self, collection_id: str, image_filter: ImageFilter, filter_description: str
     ) -> tuple[int, int, list[str]]:
         """Move every image a filter selects into a collection.
 
@@ -161,6 +161,12 @@ class CollectionService:
         Args:
             collection_id: Destination collection.
             image_filter: Narrowing, already resolved at the route boundary.
+            filter_description: The filter as the caller expressed it, recorded
+                as this batch's provenance. Passed in rather than derived from
+                ``image_filter``, which by this point has had its quality flag
+                expanded into a list of ids — the useful record is
+                ``{"quality_flag": "cross-split-duplicate"}``, not the 32 ids it
+                happened to mean today.
 
         Returns:
             The same ``(moved, unchanged, unknown)`` triple as :meth:`move_images`.
@@ -176,10 +182,16 @@ class CollectionService:
         image_ids = await anyio.to_thread.run_sync(
             partial(self._repository.list_ids, image_filter, limit=count)
         )
-        return await self.move_images(collection_id, image_ids)
+        return await self.move_images(
+            collection_id, image_ids, origin="filter", origin_detail=filter_description
+        )
 
     async def move_images(
-        self, collection_id: str, image_ids: Sequence[str]
+        self,
+        collection_id: str,
+        image_ids: Sequence[str],
+        origin: CollectionOrigin = "manual",
+        origin_detail: str | None = None,
     ) -> tuple[int, int, list[str]]:
         """Move images into a collection.
 
@@ -196,6 +208,8 @@ class CollectionService:
         Args:
             collection_id: Destination collection.
             image_ids: Images to move.
+            origin: How this batch was selected, recorded as its provenance.
+            origin_detail: The filter that selected it, when there was one.
 
         Returns:
             A triple of ``(moved, unchanged, unknown)`` — how many images changed
@@ -236,7 +250,7 @@ class CollectionService:
                 to_move.append(image_id)
 
         moved = await anyio.to_thread.run_sync(
-            self._collections.move_images, collection_id, to_move
+            self._collections.move_images, collection_id, to_move, origin, origin_detail
         )
         moved += await anyio.to_thread.run_sync(self._collections.reset_images, to_reset)
         return moved, unchanged, unknown

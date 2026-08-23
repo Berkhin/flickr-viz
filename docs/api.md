@@ -297,6 +297,61 @@ bounds the request array to match.
 without an up-front existence check a typo'd destination would answer `200` and silently do
 nothing. Same for a filter that matches nothing.
 
+### Provenance
+
+A partition without a recorded reason is not reproducible, and reproducibility is the
+deliverable. Three weeks on, a collection holding 32 images says nothing about the flag and
+threshold that put them there. So every assignment records **how it was made**, alongside the
+`moved_at` the store had been writing since it existed and exposing nowhere:
+
+| `origin` | Set by | `detail` |
+|---|---|---|
+| `manual` | default; a hand-picked image or a rectangle on the map | `null` |
+| `filter` | the server, on the filter channel | the filter, as compact JSON |
+| `import` | the client, on a pasted or uploaded id list | `null` |
+
+`import` has to come from the client, because a pasted list and a lassoed one arrive at the
+API identically — hence the `origin` field on the request, which accepts only `manual` and
+`import`; `filter` is the server's to record.
+
+The stored `detail` is serialised from the **request**, not from the resolved `ImageFilter`.
+By resolution time a quality flag has been expanded into the ids it happened to mean today,
+and `{"quality_flag":"cross-split-duplicate"}` is the reproducible record — the 32 ids are
+not. Only fields the caller actually set are included (`model_dump_json(exclude_defaults=True)`),
+so the record reads as the filter rather than as a wall of empty lists.
+
+`GET /api/collections` reports the provenance of each collection's **most recent** batch, not
+a history. That is the question worth answering cheaply, and it fits how collections are
+actually populated — one filter, one import, one lasso. A collection built from several
+batches reports the last of them; that is stated rather than implied.
+
+**Migration.** SQLite has **no** `ALTER TABLE … ADD COLUMN IF NOT EXISTS` — verified against
+the engine bundled with this Python 3.12.13 (SQLite 3.53.1), where it is a syntax error near
+`EXISTS`. The `IF NOT EXISTS` trick the rest of the schema leans on therefore cannot add a
+column to a table that already exists, so the migration reads `PRAGMA table_info` and adds
+what is missing, which is idempotent in the same way. Also verified there: a plain
+`ADD COLUMN … NOT NULL DEFAULT 'manual'` succeeds on a populated table and backfills the
+existing rows. Those rows read as `manual`, which is truthful — the filter and import
+channels did not exist when they were written. A test builds a store on the old schema and
+asserts it opens, keeps its data, and reports that.
+
+Reading it back uses SQLite's documented min/max special case: with exactly one `MAX()`
+aggregate, bare columns in the same `SELECT` take their values from the row that produced it.
+Verified on the same engine rather than assumed; in any other engine that would be an
+unspecified row.
+
+### Importing an id list
+
+There is no import endpoint. A pasted list posts through `POST /api/collections/{id}/images`
+with `origin: "import"`, because it *is* a move — inventing a second write path for the same
+operation would be two places for the overlay semantics to drift apart.
+
+`CollectionMoveResponse.unknown[]` was already the right reporting channel for ids that are
+not in this corpus, and the client surfaces it rather than swallowing it: "37 of your 400 ids
+are not in this corpus" is the single most useful thing an import can tell you. Tokens that
+cannot be an image id at all are filtered out in the browser and reported alongside it,
+because one of them would otherwise `422` the whole batch with a message naming a field index.
+
 ## The image archive
 
 `POST /api/export/images` streams the selection as a ZIP of the original JPEGs, sharing all

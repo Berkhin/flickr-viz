@@ -186,6 +186,23 @@ export type SearchResponse = {
 /** Where a collection came from (`CollectionKind`). */
 export type CollectionKind = 'builtin' | 'user'
 
+/** How an image came to be in the collection it is in (`CollectionOrigin`). */
+export type CollectionOrigin = 'manual' | 'filter' | 'import'
+
+/**
+ * Where a collection's most recent members came from (`CollectionProvenanceResponse`).
+ *
+ * The last batch, not a full history. `detail` carries the filter that matched
+ * them, as compact JSON, when `origin` is `filter` — which is what makes the
+ * partition reproducible rather than merely present.
+ */
+export type CollectionProvenance = {
+  origin: CollectionOrigin
+  detail: string | null
+  /** ISO-8601 UTC. */
+  moved_at: string
+}
+
 /**
  * One partition of the corpus as the researcher sees it (`CollectionResponse`).
  *
@@ -200,6 +217,8 @@ export type Collection = {
   kind: CollectionKind
   /** Images currently in this collection, overrides applied. */
   size: number
+  /** How its most recent members got here; `null` if nothing ever was. */
+  provenance: CollectionProvenance | null
 }
 
 /** What a move actually did (`CollectionMoveResponse`). */

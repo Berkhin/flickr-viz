@@ -208,10 +208,12 @@ async def move_images(
     """
     try:
         result = (
-            await service.move_images(collection_id, payload.ids)
+            await service.move_images(collection_id, payload.ids, origin=payload.origin)
             if payload.filter is None
             else await service.move_matching(
-                collection_id, resolve_filter(payload.filter.to_filter())
+                collection_id,
+                resolve_filter(payload.filter.to_filter()),
+                payload.filter.describe(),
             )
         )
     except CollectionNotFoundError as error:

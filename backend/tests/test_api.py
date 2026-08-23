@@ -15,13 +15,15 @@ from __future__ import annotations
 import csv
 import io
 import json
+import sqlite3
 import zipfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 import pytest
 from fastapi import status
 from fastapi.testclient import TestClient
+from pytest_mock import MockerFixture
 
 from app.core.config import get_settings
 from app.main import create_app
@@ -33,10 +35,34 @@ from tests.conftest import (
     PROJECTION_VARIANCE_RATIO,
     SLIDE_ID,
     FakeClipModel,
+    FakeTable,
 )
 
 DOG_QUERY = "a dog running through shallow water"
 CLIMB_QUERY = "a man climbing a rock face"
+
+#: The ``image_collection`` schema as it shipped before provenance, used to
+#: build a store the migration has to bring forward. Written out rather than
+#: derived from the current constant, so a future change to the live schema
+#: cannot silently make this test stop testing anything.
+_PRE_PROVENANCE_SCHEMA: Final = """
+CREATE TABLE IF NOT EXISTS collections (
+  id         TEXT PRIMARY KEY,
+  name       TEXT NOT NULL,
+  kind       TEXT NOT NULL CHECK (kind IN ('builtin', 'user')),
+  created_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS collections_name_unique
+  ON collections (name COLLATE NOCASE);
+
+CREATE TABLE IF NOT EXISTS image_collection (
+  image_id      TEXT PRIMARY KEY,
+  collection_id TEXT NOT NULL REFERENCES collections (id) ON DELETE CASCADE,
+  moved_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS image_collection_by_collection
+  ON image_collection (collection_id);
+"""
 
 
 # --------------------------------------------------------------------------- #
@@ -1091,12 +1117,16 @@ def test_renaming_a_collection_keeps_its_id_and_members(client: TestClient) -> N
     response = client.patch(f"/api/collections/{collection_id}", json={"name": "Second name"})
 
     assert response.status_code == status.HTTP_200_OK
-    assert response.json() == {
+    body = response.json()
+    provenance = body.pop("provenance")
+    assert body == {
         "id": collection_id,
         "name": "Second name",
         "kind": "user",
         "size": 1,
     }
+    # A rename does not touch the assignment, so its provenance survives it.
+    assert (provenance["origin"], provenance["detail"]) == ("manual", None)
 
 
 @pytest.mark.parametrize("method", ["patch", "delete"])
@@ -1382,6 +1412,131 @@ def test_moving_into_an_unknown_collection_is_a_404_even_when_nothing_moves(
 
     assert response.status_code == status.HTTP_404_NOT_FOUND
     assert matched.status_code == status.HTTP_404_NOT_FOUND
+
+
+# --------------------------------------------------------------------------- #
+# Collection provenance
+# --------------------------------------------------------------------------- #
+
+
+def test_a_new_collection_has_no_provenance(client: TestClient) -> None:
+    """Nothing has been moved into it, so there is nothing to report."""
+    _create(client, "Empty")
+
+    assert _collections(client)["Empty"]["provenance"] is None
+    assert _collections(client)["train"]["provenance"] is None
+
+
+def test_a_filter_move_records_the_filter_that_made_it(client: TestClient) -> None:
+    """The field that makes a partition reproducible.
+
+    A collection holding 32 images says nothing three weeks later; one holding
+    32 images *because of the cross-split-duplicate flag* can be re-derived.
+    Only the fields the caller set are stored, so the record reads as the filter
+    rather than as a wall of empty defaults.
+    """
+    collection_id = _create(client, "Quarantine")
+
+    client.post(
+        f"/api/collections/{collection_id}/images",
+        json={"filter": {"splits": ["train"], "caption_contains": "dog"}},
+    )
+    provenance = _collections(client)["Quarantine"]["provenance"]
+
+    assert provenance["origin"] == "filter"
+    assert json.loads(provenance["detail"]) == {"splits": ["train"], "caption_contains": "dog"}
+    assert provenance["moved_at"].endswith("+00:00")
+
+
+@pytest.mark.parametrize("origin", ["manual", "import"])
+def test_an_id_move_records_the_origin_the_client_declared(client: TestClient, origin: str) -> None:
+    """A pasted list and a lassoed one arrive identically, so the client says which."""
+    collection_id = _create(client, "Holdout")
+
+    client.post(
+        f"/api/collections/{collection_id}/images", json={"ids": [DOG_ID], "origin": origin}
+    )
+
+    assert _collections(client)["Holdout"]["provenance"] == {
+        "origin": origin,
+        "detail": None,
+        "moved_at": _collections(client)["Holdout"]["provenance"]["moved_at"],
+    }
+
+
+def test_provenance_reports_the_most_recent_batch(client: TestClient) -> None:
+    """The last assignment wins, which is what "where did this set come from" means.
+
+    Reported rather than a full history: collections are populated in one go —
+    one filter, one import, one lasso — and a per-image audit trail would be a
+    different feature.
+    """
+    collection_id = _create(client, "Holdout")
+
+    client.post(f"/api/collections/{collection_id}/images", json={"filter": {"splits": ["train"]}})
+    client.post(
+        f"/api/collections/{collection_id}/images", json={"ids": [CLIMB_ID], "origin": "import"}
+    )
+
+    assert _collections(client)["Holdout"]["provenance"]["origin"] == "import"
+
+
+def test_a_reset_does_not_leave_stale_provenance(client: TestClient) -> None:
+    """Provenance lives on the assignment rows, so it goes when they do."""
+    collection_id = _create(client, "Holdout")
+    client.post(f"/api/collections/{collection_id}/images", json={"ids": [DOG_ID]})
+
+    client.delete(f"/api/collections/{collection_id}/images/{DOG_ID}")
+
+    assert _collections(client)["Holdout"]["provenance"] is None
+
+
+def test_an_existing_store_without_the_provenance_columns_still_opens(
+    mocker: MockerFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    data_dir: Path,
+    fake_table: FakeTable,
+    fake_clip_model: FakeClipModel,
+) -> None:
+    """The schema's IF NOT EXISTS statements cannot add a column, so this is checked.
+
+    SQLite has no ``ALTER TABLE … ADD COLUMN IF NOT EXISTS`` — verified against
+    the engine bundled with this Python 3.12 — so the migration reads
+    ``PRAGMA table_info`` and adds what is missing. A store written by the
+    previous build must keep its data and read back as ``manual``, which is
+    truthful: the filter and import channels did not exist when it was written.
+    """
+    store = data_dir / "collections.db"
+    with sqlite3.connect(store) as setup:
+        setup.executescript(_PRE_PROVENANCE_SCHEMA)
+        setup.execute(
+            "INSERT INTO collections (id, name, kind, created_at) VALUES (?, ?, ?, ?)",
+            ("old", "Older holdout", "user", "2026-01-01T00:00:00+00:00"),
+        )
+        setup.execute(
+            "INSERT INTO image_collection (image_id, collection_id, moved_at) VALUES (?, ?, ?)",
+            (DOG_ID, "old", "2026-01-02T00:00:00+00:00"),
+        )
+
+    monkeypatch.setenv("FLICKR8K_DATA_DIR", str(data_dir))
+    get_settings.cache_clear()
+    connection = mocker.Mock(name="lancedb_connection")
+    connection.table_names.return_value = ["images"]
+    connection.open_table.return_value = fake_table
+    mocker.patch("lancedb.connect", return_value=connection)
+    mocker.patch("app.core.lifespan.SentenceTransformer", return_value=fake_clip_model)
+
+    with TestClient(create_app()) as migrated:
+        older = _collections(migrated)["Older holdout"]
+
+    get_settings.cache_clear()
+
+    assert older["size"] == 1
+    assert older["provenance"] == {
+        "origin": "manual",
+        "detail": None,
+        "moved_at": "2026-01-02T00:00:00+00:00",
+    }
 
 
 def test_filtering_the_gallery_by_collection(client: TestClient) -> None:

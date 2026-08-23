@@ -384,7 +384,17 @@ export function deleteCollection(collectionId: string, signal?: AbortSignal): Pr
  * times.
  */
 export type CollectionMoveSource =
-  { kind: 'ids'; ids: readonly string[] } | { kind: 'filter'; filter: ImageFilter }
+  | {
+      kind: 'ids'
+      ids: readonly string[]
+      /**
+       * How the ids were chosen, recorded as the batch's provenance. Omitted
+       * means `manual`. A pasted list and a lassoed one arrive at the API
+       * identically, so only the caller can tell them apart.
+       */
+      origin?: 'manual' | 'import'
+    }
+  | { kind: 'filter'; filter: ImageFilter }
 
 /**
  * Move images into a collection, reporting what changed and what was unknown.
@@ -403,7 +413,7 @@ export function moveImagesToCollection(
 ): Promise<CollectionMove> {
   const body =
     source.kind === 'ids'
-      ? { ids: [...source.ids] }
+      ? { ids: [...source.ids], origin: source.origin ?? 'manual' }
       : { filter: filterRequestFields(source.filter) }
 
   return request<CollectionMove>(`/collections/${encodeURIComponent(collectionId)}/images`, {
