@@ -32,9 +32,10 @@ src/
 ├── features/
 │   ├── gallery/             # browse grid, cards, pagination hook, view model
 │   ├── search/              # search bar, ranked results, search hook
-│   ├── filters/             # split, caption-text and quality filters; wire encoding
+│   ├── filters/             # collection, caption-text and quality filters; wire encoding
+│   ├── collections/         # the user's corpus partition: chips, manager, move menu
 │   ├── projection/          # embedding map: canvas, viewport maths, palette, hover
-│   ├── export/              # CSV/JSONL download button and mutation
+│   ├── export/              # CSV/JSONL manifest and ZIP archive buttons, with their mutations
 │   ├── inspector/           # detail dialog + detail hook
 │   └── stats/               # footer counts
 ├── lib/                     # api-client, query-keys, cn()
@@ -59,7 +60,8 @@ favour. Search progress reaches the header through `useIsFetching` rather than b
 query out of its view.
 
 **`staleTime: Infinity`.** The index is built offline and the API only reads it, so no
-response can change while the app is open. Refetching would be pure waste — most sharply for
+response can change while the app is open — *with one carve-out since collections landed;
+see "Collections are the one thing that goes stale" below.* Refetching would be pure waste — most sharply for
 search, where a cache miss costs a CPU forward pass through CLIP's text encoder. Retries are
 suppressed for any status below 500: a 404 or a 422 is a verdict, not a hiccup.
 
@@ -96,6 +98,41 @@ reading `0.31` as "31% match" would be misreading it.
 **Wire types stay snake_case.** `types/api.ts` mirrors `backend/app/models/schemas.py` field
 for field. Renaming to camelCase would buy idiomatic TS at the cost of a mapping layer whose
 only job is to hide that the backend speaks Python; identical names keep drift greppable.
+
+**Collections are the one thing that goes stale.** They are the only mutable state the API
+exposes, and a move is invisible to the cache: it changes the *result set* of every
+collection-filtered query while leaving the cache key byte-for-byte identical, because the
+filter the user selected did not change. Under `staleTime: Infinity` nothing would refetch
+and the grid would keep serving pre-move pages. So every successful create/rename/delete/
+move/reset invalidates `collections.all`, `dataset.all`, `search.all` **and**
+`projection.all`. That over-fetches slightly — a rename cannot change a result set — but the
+alternative is a per-mutation matrix of which keys a given change can reach, which goes
+stale the first time someone adds a field. `useCollectionMutations` says so in a comment,
+because it reads like something to optimise away and is not.
+
+**Deleting a filtered-on collection prunes the filter at the mutation site.** The manager
+dialog's delete handler drops the id via `onChange`, rather than a `useEffect` watching for
+ids that stopped resolving. The component already knows exactly which id disappeared;
+reacting to that afterwards would be inferring something it was told.
+
+**`splits` stays in the filter type, unused by the UI.** The built-in collections *are* the
+splits, so the collection group covers the ground, and the UI no longer sets `splits`. The
+field remains because it mirrors a real API dimension the backend still accepts — and
+because the two mean genuinely different things: `split` is the dataset's immutable
+partition, which the leakage figures are computed from, and `collection` is the user's
+working one. A comment in `image-filter.ts` says so, so nobody later "cleans up" one into
+the other.
+
+**The map is the bulk-move surface.** `MoveToCollectionMenu` sits beside `ExportButton` in
+the projection's selection toolbar, scoped to the same `selectedIds` the box selection
+already derives. Re-partitioning a corpus one image at a time through the inspector is not a
+workflow anyone would use; lassoing a cluster and moving it is the point of having a map.
+The grid deliberately gained no multi-select — a larger change this already covers.
+
+**The map still colours by split, not collection.** `ProjectionPoint` carries no collection
+field. The palette has five chart slots and the map is the one view that still shows the
+corpus as the dataset actually partitions it; collection membership already reaches it
+through the `matches` flag when a collection filter is active.
 
 ## Deviations from the scaffold and the docs
 

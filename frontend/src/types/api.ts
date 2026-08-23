@@ -14,8 +14,17 @@
 export type ImageSummary = {
   id: string
   file_name: string
-  /** Dataset split: `train`, `validation`, or `test` in the shipped corpus. */
+  /**
+   * Dataset split: `train`, `validation`, or `test` in the shipped corpus.
+   * Immutable ground truth — a collection move never changes it.
+   */
   split: string
+  /**
+   * The collection this image currently sits in. Equal to `split` unless the
+   * user has moved it. Shown beside the split wherever the two differ, so a
+   * re-partition never quietly redefines what "test set" means.
+   */
+  collection: string
   /** Root-relative, e.g. `/images/1000268201_693b08cb0e.jpg`. */
   image_url: string
 }
@@ -68,8 +77,13 @@ export type CaptionRetrieval = {
 /** Corpus-level counts (`DatasetStatsResponse`). */
 export type DatasetStats = {
   total_images: number
-  /** Row count per split; only splits present in the index are listed. */
+  /**
+   * Row count per split; only splits present in the index are listed.
+   * Unaffected by collection moves — this is the dataset's own partition.
+   */
   images_by_split: Record<string, number>
+  /** Row count per effective collection, keyed by collection id. Follows moves. */
+  images_by_collection: Record<string, number>
   /**
    * Whether `GET /projection` will succeed. Lets the shell hide the map tab
    * instead of discovering the absence through a failed request.
@@ -131,4 +145,31 @@ export type SearchResponse = {
   query: string
   count: number
   results: SearchResult[]
+}
+
+/** Where a collection came from (`CollectionKind`). */
+export type CollectionKind = 'builtin' | 'user'
+
+/**
+ * One partition of the corpus as the researcher sees it (`CollectionResponse`).
+ *
+ * `split` is the dataset's immutable partition; a collection is the editable
+ * overlay on top of it. The three built-ins mirror the splits actually present
+ * in the index and cannot be renamed or deleted.
+ */
+export type Collection = {
+  /** A split name for built-ins, a uuid4 hex string for user collections. */
+  id: string
+  name: string
+  kind: CollectionKind
+  /** Images currently in this collection, overrides applied. */
+  size: number
+}
+
+/** What a move actually did (`CollectionMoveResponse`). */
+export type CollectionMove = {
+  moved: number
+  unchanged: number
+  /** Requested ids that are not in the index. Reported, not stored. */
+  unknown: string[]
 }

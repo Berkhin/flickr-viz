@@ -16,9 +16,12 @@ from fastapi import Depends, Query, Request
 
 from app.core.config import Settings, get_settings
 from app.core.lifespan import RESOURCES_ATTRIBUTE, AppResources
-from app.models.domain import ImageFilter, QualityFlag
-from app.models.schemas import CaptionNeedle, SplitName
+from app.models.domain import CollectionSelection, ImageFilter, QualityFlag
+from app.models.schemas import CaptionNeedle, CollectionId, SplitName
 from app.repositories.analysis_repository import AnalysisRepository
+from app.repositories.collection_repository import CollectionRepository
+from app.services.archive_service import ArchiveService
+from app.services.collection_service import CollectionService
 from app.services.dataset_service import DatasetService
 from app.services.export_service import ExportService
 from app.services.projection_service import ProjectionService
@@ -77,14 +80,88 @@ def resolve_quality_flag(
     return replace(image_filter, quality_flag=None, ids=tuple(sorted(selected)))
 
 
+def resolve_collections(
+    image_filter: ImageFilter, collections: CollectionRepository
+) -> ImageFilter:
+    """Turn requested collection ids into something the store can be asked.
+
+    The second filter dimension that is not a property of a row. Unlike the
+    quality flag it does **not** compile into ``ids``: that channel is already
+    the quality flag's, and whichever resolver ran second would silently
+    overwrite the first. A collection resolves into its own
+    :class:`~app.models.domain.CollectionSelection` instead, and the two then
+    intersect through the ordinary ``AND`` between clauses.
+
+    ``excluded_ids`` is every overridden id whose target is *not* selected —
+    including images whose split was never selected either. Those are redundant
+    but harmless: ``id NOT IN (…)`` only ever removes rows the split clause
+    already admitted. Computing the minimal set would mean asking the index for
+    each moved image's split, which is a query this boundary should not make.
+
+    An unknown or deleted collection id contributes nothing, so a filter naming
+    only unknown ids resolves to "keep nothing" — unsatisfiable, not ignored,
+    exactly as a quality flag with no analysis behaves.
+
+    Args:
+        image_filter: Filter as parsed from the request.
+        collections: The overlay store.
+
+    Returns:
+        An equivalent filter with ``collection_selection`` filled in.
+    """
+    if not image_filter.collections:
+        return image_filter
+
+    selected = set(image_filter.collections)
+    kinds = collections.kinds()
+    assignments = collections.overlay().assignments
+
+    # A built-in collection's id *is* its split name, which is what lets the
+    # selection be matched against the ``split`` column directly.
+    split_names = tuple(sorted(name for name in selected if kinds.get(name) == "builtin"))
+    moved_in = tuple(
+        sorted(image_id for image_id, target in assignments.items() if target in selected)
+    )
+    excluded = tuple(
+        sorted(image_id for image_id, target in assignments.items() if target not in selected)
+    )
+
+    return replace(
+        image_filter,
+        collection_selection=CollectionSelection(
+            split_names=split_names, moved_in_ids=moved_in, excluded_ids=excluded
+        ),
+    )
+
+
+def resolve_filter(
+    image_filter: ImageFilter,
+    analysis: AnalysisRepository | None,
+    collections: CollectionRepository,
+) -> ImageFilter:
+    """Fold both non-row filter dimensions in, once, at the edge.
+
+    Args:
+        image_filter: Filter as parsed from the request.
+        analysis: The loaded analysis, if any.
+        collections: The overlay store.
+
+    Returns:
+        A filter every layer below can treat as ordinary predicates.
+    """
+    return resolve_collections(resolve_quality_flag(image_filter, analysis), collections)
+
+
 def get_filter_resolver(resources: ResourcesDep) -> Callable[[ImageFilter], ImageFilter]:
-    """Provide flag resolution to routes whose filter arrives in a body.
+    """Provide filter resolution to routes whose filter arrives in a body.
 
     ``GET`` routes get an already-resolved filter from :func:`get_image_filter`.
     ``POST`` routes build theirs from the payload, so they need the resolution
     step as something they can apply — one call, not logic in the route.
     """
-    return lambda image_filter: resolve_quality_flag(image_filter, resources.analysis_repository)
+    return lambda image_filter: resolve_filter(
+        image_filter, resources.analysis_repository, resources.collection_repository
+    )
 
 
 def get_image_filter(
@@ -101,6 +178,10 @@ def get_image_filter(
         QualityFlag | None,
         Query(description="Restrict to a finding from the offline data-quality pass."),
     ] = None,
+    collection: Annotated[
+        list[CollectionId] | None,
+        Query(description="Repeatable. Restrict to these collections; omit for all."),
+    ] = None,
 ) -> ImageFilter:
     """Assemble the shared corpus filter from query parameters.
 
@@ -116,21 +197,27 @@ def get_image_filter(
 
     Args:
         resources: Startup singletons, for the analysis the flag resolves against.
-        split: Repeated ``split`` query parameters, if any.
+        split: Repeated ``split`` query parameters, if any. The dataset's own
+            immutable partition, kept alongside ``collection`` rather than
+            replaced by it — one is ground truth, the other is the user's
+            working overlay, and a researcher needs to ask about both.
         caption_contains: Substring to require in at least one caption.
         quality_flag: Data-quality finding to narrow to.
+        collection: Repeated ``collection`` query parameters, if any.
 
     Returns:
-        The filter to hand to a service, with any quality flag already resolved
-        to ids; empty when no parameter is given.
+        The filter to hand to a service, with the quality flag and the
+        collections already resolved; empty when no parameter is given.
     """
-    return resolve_quality_flag(
+    return resolve_filter(
         ImageFilter(
             splits=tuple(split or ()),
             caption_contains=caption_contains,
             quality_flag=quality_flag,
+            collections=tuple(collection or ()),
         ),
         resources.analysis_repository,
+        resources.collection_repository,
     )
 
 
@@ -140,9 +227,18 @@ ImageFilterDep = Annotated[ImageFilter, Depends(get_image_filter)]
 FilterResolverDep = Annotated[Callable[[ImageFilter], ImageFilter], Depends(get_filter_resolver)]
 
 
+def get_collection_service(resources: ResourcesDep) -> CollectionService:
+    """Build the collection service for this request."""
+    return CollectionService(resources.image_repository, resources.collection_repository)
+
+
 def get_dataset_service(resources: ResourcesDep) -> DatasetService:
     """Build the dataset service for this request."""
-    return DatasetService(resources.image_repository, resources.analysis_repository)
+    return DatasetService(
+        resources.image_repository,
+        get_collection_service(resources),
+        resources.analysis_repository,
+    )
 
 
 def get_search_service(resources: ResourcesDep) -> SearchService:
@@ -151,6 +247,7 @@ def get_search_service(resources: ResourcesDep) -> SearchService:
         repository=resources.image_repository,
         model=resources.clip_model,
         device=resources.settings.torch_device,
+        collections=get_collection_service(resources),
     )
 
 
@@ -163,8 +260,23 @@ def get_export_service(resources: ResourcesDep) -> ExportService:
     return ExportService(
         repository=resources.image_repository,
         search_service=get_search_service(resources),
+        collections=get_collection_service(resources),
         projection=resources.projection_repository,
         analysis=resources.analysis_repository,
+    )
+
+
+def get_archive_service(resources: ResourcesDep) -> ArchiveService:
+    """Build the ZIP archive service for this request.
+
+    Composed from the export service so that "the current selection" means
+    exactly the same four modes it does for the manifest endpoint.
+    """
+    return ArchiveService(
+        export_service=get_export_service(resources),
+        repository=resources.image_repository,
+        images_dir=resources.settings.images_dir,
+        max_images=resources.settings.max_archive_images,
     )
 
 
@@ -181,7 +293,9 @@ def get_projection_service(resources: ResourcesDep) -> ProjectionService:
     )
 
 
+CollectionServiceDep = Annotated[CollectionService, Depends(get_collection_service)]
 DatasetServiceDep = Annotated[DatasetService, Depends(get_dataset_service)]
 SearchServiceDep = Annotated[SearchService, Depends(get_search_service)]
 ExportServiceDep = Annotated[ExportService, Depends(get_export_service)]
+ArchiveServiceDep = Annotated[ArchiveService, Depends(get_archive_service)]
 ProjectionServiceDep = Annotated[ProjectionService, Depends(get_projection_service)]

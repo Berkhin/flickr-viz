@@ -173,7 +173,10 @@ export function App(): JSX.Element {
             id: imageId,
             imageUrl: '',
             alt: `Flickr8k image ${imageId}`,
+            // Unknown until the inspector fetches the record; both are
+            // overwritten the moment it resolves.
             split: '',
+            collection: '',
           })
         }
       />

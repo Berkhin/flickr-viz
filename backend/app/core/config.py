@@ -32,6 +32,14 @@ class Settings(BaseSettings):
         analysis_file_name: Artefact written by ``scripts/analyze.py``, optional
             on the same terms: without it the data-quality filters do not
             appear.
+        collections_db_file_name: SQLite store holding user-created collections
+            and the image overrides that re-partition the corpus. Unlike the two
+            artefacts above this one is written by the API and created on first
+            open, so its absence is a fresh install rather than a missing
+            capability.
+        max_archive_images: Ceiling on how many images one ZIP download may
+            contain. Roughly 8 000 JPEGs at a few hundred KB each is about a
+            gigabyte, which is not a response to start streaming by accident.
         clip_model_id: Bi-encoder used for *text* queries. It must be the same
             checkpoint the images were embedded with — a mismatch silently
             yields a shared space that isn't shared, and search degrades to
@@ -67,6 +75,9 @@ class Settings(BaseSettings):
     lancedb_table_name: str = "images"
     projection_file_name: str = "projection.json"
     analysis_file_name: str = "analysis.json"
+    collections_db_file_name: str = "collections.db"
+
+    max_archive_images: int = 2000
 
     clip_model_id: str = "clip-ViT-B-32"
     torch_device: Literal["cpu"] = "cpu"
@@ -101,6 +112,17 @@ class Settings(BaseSettings):
     def analysis_path(self) -> Path:
         """File holding the data-quality measurements, if they were computed."""
         return self.data_dir / self.analysis_file_name
+
+    @property
+    def collections_path(self) -> Path:
+        """File backing the user-collection overlay store.
+
+        Sits under ``data/`` like the other artefacts, which is already
+        gitignored wholesale and already the container's bind mount, so
+        collections survive ``docker compose build`` with no compose change.
+        SQLite's ``-wal`` and ``-shm`` sidecars land beside it.
+        """
+        return self.data_dir / self.collections_db_file_name
 
 
 @lru_cache(maxsize=1)

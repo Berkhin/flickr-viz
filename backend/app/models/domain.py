@@ -12,7 +12,8 @@ trust boundary, so validation would only cost cycles on the read path.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
 from typing import Literal
 
 #: File formats the export endpoint can produce. ``csv`` is the spreadsheet and
@@ -24,6 +25,11 @@ ExportFormat = Literal["csv", "jsonl"]
 #: to a set of image ids, so they compose with the split and caption filters
 #: through the same query path rather than needing one of their own.
 QualityFlag = Literal["near-duplicate", "cross-split-duplicate", "weak-captions"]
+
+#: Where a collection came from. ``builtin`` ones mirror the splits actually
+#: present in the index and cannot be renamed or deleted; ``user`` ones are
+#: created through the API.
+CollectionKind = Literal["builtin", "user"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,6 +96,104 @@ class CaptionRetrieval:
 
 
 @dataclass(frozen=True, slots=True)
+class Collection:
+    """One partition of the corpus as the researcher sees it.
+
+    Attributes:
+        id: Stable identifier. For a built-in this **is** the split name, which
+            is what lets the filter resolver match it against the ``split``
+            column directly; for a user collection it is a ``uuid4`` hex string.
+        name: Display name. Unique case-insensitively across both kinds.
+        kind: Whether this mirrors a dataset split or was created by the user.
+        size: How many images currently sit in it, overrides applied.
+    """
+
+    id: str
+    name: str
+    kind: CollectionKind
+    size: int
+
+
+@dataclass(frozen=True, slots=True)
+class CollectionSelection:
+    """A collection filter resolved into terms the store can actually answer.
+
+    A collection is not a column. Membership is "the image's split, unless an
+    override says otherwise", which is two facts from two different stores, so
+    the selection has to be flattened into id sets at the boundary before any
+    predicate can be built.
+
+    Kept as its own value object rather than three loose fields on
+    :class:`ImageFilter` because the three are only meaningful together: any one
+    of them alone describes half a condition.
+
+    Attributes:
+        split_names: The built-in collections selected. These are split names,
+            matched against the ``split`` column.
+        moved_in_ids: Ids overridden *into* one of the selected collections.
+            Re-added regardless of their split.
+        excluded_ids: Ids overridden *out of* a selected built-in. Deliberately
+            not "every overridden id": one moved *into* a selected collection is
+            re-added by ``moved_in_ids`` anyway, so leaving it out keeps the
+            ``IN`` list shorter at no cost to correctness.
+    """
+
+    split_names: tuple[str, ...] = ()
+    moved_in_ids: tuple[str, ...] = ()
+    excluded_ids: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class CollectionOverlay:
+    """The override state, read fresh per request.
+
+    Only overrides are stored. An image absent from :attr:`assignments` sits in
+    its ground-truth split, which is what makes the zero-override case identical
+    to the behaviour before collections existed.
+
+    Attributes:
+        assignments: Image id to collection id, **overrides only**.
+    """
+
+    assignments: Mapping[str, str]
+
+    def effective(self, image_id: str, split: str) -> str:
+        """Return the collection this image actually belongs to.
+
+        Args:
+            image_id: The image to resolve.
+            split: Its ground-truth split, used when no override exists.
+
+        Returns:
+            The override target, or ``split`` when the image was never moved.
+        """
+        return self.assignments.get(image_id, split)
+
+    def decorate_summary(self, summary: ImageSummary) -> ImageSummary:
+        """Stamp the effective collection onto a summary.
+
+        Args:
+            summary: Record as the repository read it, ``collection`` still
+                defaulted to its split.
+
+        Returns:
+            The same record with ``collection`` resolved.
+        """
+        return replace(summary, collection=self.effective(summary.id, summary.split))
+
+    def decorate_detail(self, detail: ImageDetail) -> ImageDetail:
+        """Stamp the effective collection onto a detail record.
+
+        Args:
+            detail: Record as the repository read it.
+
+        Returns:
+            The same record with ``collection`` resolved.
+        """
+        return replace(detail, collection=self.effective(detail.id, detail.split))
+
+
+@dataclass(frozen=True, slots=True)
 class ImageFilter:
     """A narrowing of the corpus, shared by browsing, search and export.
 
@@ -118,12 +222,23 @@ class ImageFilter:
             quality flag was requested and the analysis that would satisfy it
             has not been computed. Collapsing those two cases into one would
             turn an unsatisfiable filter into a silently ignored one.
+        collections: Collection ids to keep, as *requested*. Like
+            ``quality_flag`` this is not a property of a row, but unlike it the
+            resolution lands in :attr:`collection_selection` rather than in
+            ``ids`` — the two dimensions would otherwise fight over the single
+            id channel, and the second one resolved would silently win.
+        collection_selection: ``collections`` resolved against the overlay
+            store at the route boundary. ``None`` means unresolved, which for a
+            non-empty ``collections`` would be a wiring bug rather than "keep
+            everything".
     """
 
     splits: tuple[str, ...] = ()
     caption_contains: str | None = None
     quality_flag: QualityFlag | None = None
     ids: tuple[str, ...] | None = None
+    collections: tuple[str, ...] = ()
+    collection_selection: CollectionSelection | None = None
 
     @property
     def is_empty(self) -> bool:
@@ -132,12 +247,21 @@ class ImageFilter:
         Lets callers skip building an expression, and lets the service skip a
         second row count when the filtered total cannot differ from the corpus
         total.
+
+        ``collections`` is read here rather than ``collection_selection``
+        because the *intent* is what makes the filter non-empty: a selection
+        that resolves to nothing still has to narrow to nothing. Reporting a
+        collection-only filter as empty would make ``list_images`` skip the
+        filtered count and report the corpus total as ``total`` — broken
+        pagination — and make ``ProjectionService`` mark every point as
+        matching.
         """
         return (
             not self.splits
             and not self.caption_contains
             and self.quality_flag is None
             and self.ids is None
+            and not self.collections
         )
 
 
@@ -148,12 +272,19 @@ class ImageSummary:
     Attributes:
         id: Flickr photo id (the filename without its extension).
         file_name: Basename under the images directory.
-        split: Source split — ``train``, ``validation`` or ``test``.
+        split: Source split — ``train``, ``validation`` or ``test``. Immutable
+            ground truth from the dataset itself.
+        collection: The partition the researcher currently has this image in.
+            Equal to ``split`` unless it has been moved. Deliberately **not**
+            defaulted: the repository sets it from the row's own split, so an
+            overlay stamp that never happens degrades to the truthful value
+            instead of leaking an empty string into the UI.
     """
 
     id: str
     file_name: str
     split: str
+    collection: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,7 +294,8 @@ class ImageDetail:
     Attributes:
         id: Flickr photo id.
         file_name: Basename under the images directory.
-        split: Source split.
+        split: Source split, immutable ground truth.
+        collection: Effective collection; see :class:`ImageSummary`.
         captions: The human reference captions, in dataset column order.
             Flickr8k supplies five; blank ones were dropped at ingestion, so
             treat the count as "usually five", not "always five".
@@ -172,6 +304,7 @@ class ImageDetail:
     id: str
     file_name: str
     split: str
+    collection: str
     captions: list[str]
 
 
@@ -249,6 +382,13 @@ class ProjectionPoint:
         matches: Whether this image satisfies the active filter. Non-matching
             points are still returned: seeing *where in the corpus* a filtered
             subset sits is the question a map answers and a grid cannot.
+
+    There is deliberately no ``collection`` field. The map colours by
+    ground-truth split on a fixed three-colour palette, and collection
+    membership already reaches the client through ``matches`` when a collection
+    filter is active. Extending the palette to N arbitrary user names is a
+    different feature, and colouring the map by a mutable overlay would lose the
+    one view that still shows the corpus as the dataset actually partitions it.
     """
 
     id: str
@@ -285,6 +425,11 @@ class DatasetStats:
         total_images: Rows in the index.
         images_by_split: Row count per split. Only splits actually present are
             listed — a ``--limit``ed ingestion run may contain just ``train``.
+            **Unaffected by moves**: this is the ground-truth partition, and it
+            staying still while ``images_by_collection`` shifts is the visible
+            proof that a re-partition did not corrupt the leakage numbers.
+        images_by_collection: Row count per effective collection, overrides
+            applied. Keyed by collection id.
         near_duplicate_images: Images appearing in at least one near-duplicate
             pair, or ``None`` when no analysis has been computed.
         cross_split_duplicate_pairs: Near-duplicate pairs spanning two splits —
@@ -295,6 +440,7 @@ class DatasetStats:
 
     total_images: int
     images_by_split: dict[str, int]
+    images_by_collection: dict[str, int]
     near_duplicate_images: int | None = None
     cross_split_duplicate_pairs: int | None = None
     caption_retrieval: CaptionRetrieval | None = None

@@ -110,7 +110,16 @@ into routes. No module-level global singletons except those owned by the lifespa
 
 Ingestion, embedding, and index-building live in standalone, re-runnable CLI scripts —
 **not** in the API. Each script must be idempotent, log progress, and support resuming
-or `--force` re-computation. The API is a pure reader of what these scripts produce.
+or `--force` re-computation. **The API is a pure reader of the corpus index these scripts
+produce** — it never writes to the LanceDB table, and `split` therefore stays immutable
+ground truth that `scripts/analyze.py` can measure cross-split leakage from.
+
+**The one exception**, added with user collections: the API owns a small mutable store of
+its own at `data/collections.db` (stdlib `sqlite3`), holding user-created collections and
+the per-image overrides that re-partition the corpus. It is an *overlay* — every image's
+effective collection defaults to its split, and moving one writes an override rather than
+touching the index. Any future writable state must follow the same rule: a separate store,
+never the index. See `app/repositories/collection_repository.py` and `docs/api.md`.
 
 ### 4.3 Frontend structure
 

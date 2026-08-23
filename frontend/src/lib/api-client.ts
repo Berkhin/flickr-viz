@@ -11,6 +11,8 @@ import {
   type ImageFilter,
 } from '@/features/filters/image-filter'
 import type {
+  Collection,
+  CollectionMove,
   DatasetStats,
   ExportFormat,
   ImagePage,
@@ -42,6 +44,9 @@ const API_PREFIX = '/api'
  * so drift between the two contracts is a one-file grep.
  */
 export const MAX_QUERY_LENGTH = 500
+
+/** Mirrors `MAX_COLLECTION_NAME_LENGTH` in backend/app/models/schemas.py. */
+export const MAX_COLLECTION_NAME_LENGTH = 64
 
 /**
  * Status carried by an {@link ApiError} that never reached the server.
@@ -136,6 +141,23 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   }
 
   return (await response.json()) as T
+}
+
+/**
+ * Issue a request whose success carries no body.
+ *
+ * Separate from {@link request} rather than a special case inside it: the
+ * collection deletes answer `204 No Content`, and calling `response.json()` on
+ * an empty body throws a parse error that would surface as a failed mutation
+ * for a request that actually succeeded.
+ */
+async function requestNoContent(path: string, init?: RequestInit): Promise<void> {
+  const response = await send(`${API_BASE_URL}${API_PREFIX}${path}`, init)
+
+  if (!response.ok) {
+    const body: unknown = await response.json().catch(() => null)
+    throw new ApiError(response.status, extractDetail(body, response.statusText))
+  }
 }
 
 /**
@@ -275,6 +297,102 @@ export function exportImages(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
+    signal,
+  })
+}
+
+/**
+ * Download the selected images themselves, as a ZIP.
+ *
+ * Same four selection modes as {@link exportImages}; the difference is the
+ * payload. The backend refuses a selection above its archive ceiling with a
+ * 413 *before* sending any bytes, which surfaces here as an `ApiError` rather
+ * than as a truncated file.
+ */
+export function exportImageArchive(
+  params: {
+    filter: ImageFilter
+    ids?: readonly string[]
+    query?: string
+    similarToImageId?: string
+    limit?: number
+  },
+  signal?: AbortSignal,
+): Promise<Blob> {
+  const body: Record<string, unknown> = { ...filterRequestFields(params.filter) }
+  if (params.ids !== undefined && params.ids.length > 0) body.ids = [...params.ids]
+  if (params.query !== undefined && params.query.length > 0) body.query = params.query
+  if (params.similarToImageId !== undefined) body.image_id = params.similarToImageId
+  if (params.limit !== undefined) body.limit = params.limit
+
+  return requestBlob('/export/images', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal,
+  })
+}
+
+/** List every collection with its current size, built-ins first. */
+export function fetchCollections(signal?: AbortSignal): Promise<Collection[]> {
+  return request<Collection[]>('/collections', { signal })
+}
+
+/** Create a user collection. Rejects with a 409 `ApiError` on a duplicate name. */
+export function createCollection(name: string, signal?: AbortSignal): Promise<Collection> {
+  return request<Collection>('/collections', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name }),
+    signal,
+  })
+}
+
+/** Rename a user collection. 403 for a built-in, 409 for a duplicate name. */
+export function renameCollection(
+  collectionId: string,
+  name: string,
+  signal?: AbortSignal,
+): Promise<Collection> {
+  return request<Collection>(`/collections/${encodeURIComponent(collectionId)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name }),
+    signal,
+  })
+}
+
+/** Delete a user collection; its images revert to their splits. 403 for a built-in. */
+export function deleteCollection(collectionId: string, signal?: AbortSignal): Promise<void> {
+  return requestNoContent(`/collections/${encodeURIComponent(collectionId)}`, {
+    method: 'DELETE',
+    signal,
+  })
+}
+
+/** Move images into a collection, reporting what changed and what was unknown. */
+export function moveImagesToCollection(
+  collectionId: string,
+  ids: readonly string[],
+  signal?: AbortSignal,
+): Promise<CollectionMove> {
+  return request<CollectionMove>(`/collections/${encodeURIComponent(collectionId)}/images`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ids: [...ids] }),
+    signal,
+  })
+}
+
+/** Drop one image's override, returning it to its ground-truth split. */
+export function resetImageCollection(
+  collectionId: string,
+  imageId: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  const collection = encodeURIComponent(collectionId)
+  return requestNoContent(`/collections/${collection}/images/${encodeURIComponent(imageId)}`, {
+    method: 'DELETE',
     signal,
   })
 }

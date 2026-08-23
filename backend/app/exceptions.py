@@ -38,7 +38,84 @@ class ProjectionUnavailableError(Flickr8kError):
 class DatasetUnavailableError(Flickr8kError):
     """The on-disk artefacts the API reads are missing or unreadable.
 
-    Raised at startup rather than per request: the API is a pure reader of what
-    ``scripts/ingest.py`` produces (CLAUDE.md §4.2), so a missing index is an
-    operator error to surface immediately, not a condition to degrade through.
+    Raised at startup rather than per request: the API is a pure reader of the
+    corpus index ``scripts/ingest.py`` produces (CLAUDE.md §4.2), so a missing
+    index is an operator error to surface immediately, not a condition to
+    degrade through.
     """
+
+
+class ArchiveTooLargeError(Flickr8kError):
+    """The requested ZIP would hold more images than the configured ceiling.
+
+    Raised *before* the response starts. Once a streaming response has begun
+    there is no way to turn a problem into a status code, and a silently
+    truncated archive is worse than a refused one.
+    """
+
+    def __init__(self, count: int, maximum: int) -> None:
+        """Record both numbers so the message can name them.
+
+        Args:
+            count: Images the selection would contain.
+            maximum: Configured ceiling.
+        """
+        super().__init__(
+            f"The selection holds {count} images, above the archive limit of {maximum}. "
+            "Narrow the filter or select fewer images."
+        )
+        self.count = count
+        self.maximum = maximum
+
+
+class CollectionNotFoundError(Flickr8kError):
+    """No collection with the requested id exists in the overlay store."""
+
+    def __init__(self, collection_id: str) -> None:
+        """Record the id that missed so the route can echo it back.
+
+        Args:
+            collection_id: The identifier that was looked up.
+        """
+        super().__init__(f"No collection with id {collection_id!r}")
+        self.collection_id = collection_id
+
+
+class DuplicateCollectionNameError(Flickr8kError):
+    """A collection with that name already exists.
+
+    Names are compared case-insensitively: two collections called ``Holdout``
+    and ``holdout`` would be indistinguishable in the filter bar, and a
+    researcher who cannot tell which one they are filtering by has a worse
+    problem than a rejected create.
+    """
+
+    def __init__(self, name: str) -> None:
+        """Record the name that collided.
+
+        Args:
+            name: The requested collection name.
+        """
+        super().__init__(f"A collection named {name!r} already exists")
+        self.name = name
+
+
+class BuiltinCollectionError(Flickr8kError):
+    """A built-in collection was asked to do something only user ones can.
+
+    The three built-ins mirror the dataset's own splits, which are immutable
+    ground truth (see :mod:`app.repositories.collection_repository`). Renaming
+    or deleting one would make the overlay claim authority it does not have.
+    """
+
+    def __init__(self, collection_id: str) -> None:
+        """Record the built-in that was targeted.
+
+        Args:
+            collection_id: The built-in collection's id, which is a split name.
+        """
+        super().__init__(
+            f"Collection {collection_id!r} is built in from the dataset split and cannot "
+            "be renamed or deleted"
+        )
+        self.collection_id = collection_id

@@ -71,17 +71,26 @@ _QUERY_VECTORS: Final[dict[str, list[float]]] = {
 #: fixture image, so an unknown query still ranks deterministically.
 _DEFAULT_QUERY_VECTOR: Final = [0.5, 0.5, 0.5, 0.5]
 
-#: The three clause shapes ``_build_filter_expression`` can emit, plus the
+#: The clause shapes ``_build_filter_expression`` can emit, plus the
 #: id-equality lookup. Anything else must raise rather than be ignored — a
 #: double that shrugs at a filter it does not understand turns every filtering
 #: test into a test of nothing.
 _ID_FILTER_PATTERN: Final = re.compile(r"^id = '(?P<value>.*)'$")
 #: ``split IN (...)`` narrows the corpus; ``id IN (...)`` fetches an explicit
-#: selection for export. Same shape, so one pattern captures the column.
-_MEMBERSHIP_FILTER_PATTERN: Final = re.compile(r"^(?P<column>id|split) IN \((?P<literals>.*)\)$")
+#: selection for export. Same shape, so one pattern captures the column, and the
+#: optional ``NOT`` covers the exclusion half of a collection selection.
+_MEMBERSHIP_FILTER_PATTERN: Final = re.compile(
+    r"^(?P<column>id|split) (?P<negated>NOT )?IN \((?P<literals>.*)\)$"
+)
 _CAPTION_FILTER_PATTERN: Final = re.compile(
     r"^LOWER\(array_to_string\(captions, ' '\)\) LIKE '%(?P<needle>.*)%' ESCAPE '\\'$"
 )
+
+#: Disjunction separator inside a parenthesised group. Only the collection
+#: selection emits one, and only ever inside parentheses — which is the property
+#: worth modelling, because an unparenthesised ``OR`` reaching this double means
+#: the real engine would have mis-grouped the whole expression.
+_OR_SEPARATOR: Final = " OR "
 
 #: Pulls the individual quoted values out of an ``IN`` list.
 _SQL_LITERAL_PATTERN: Final = re.compile(r"'((?:[^']|'')*)'")
@@ -94,7 +103,65 @@ _MATCH_NOTHING_CLAUSE: Final = "false"
 #: Clauses are joined with this. Splitting on it is safe rather than merely
 #: convenient: the repository lowercases the caption needle before embedding it,
 #: so no user-supplied text can ever contain the uppercase separator.
+#:
+#: It must nevertheless be split at **paren depth zero only**. A collection
+#: selection contains its own ``AND`` inside parentheses, and a naive
+#: ``str.split`` would tear it into two fragments that parse as neither clause.
 _CLAUSE_SEPARATOR: Final = " AND "
+
+
+def _split_top_level(expression: str, separator: str) -> list[str]:
+    """Split on a separator, ignoring occurrences inside parentheses.
+
+    Args:
+        expression: Filter expression built by the repository.
+        separator: ``" AND "`` or ``" OR "``.
+
+    Returns:
+        The top-level parts, in order.
+    """
+    parts: list[str] = []
+    depth = 0
+    start = 0
+    index = 0
+    while index < len(expression):
+        character = expression[index]
+        if character == "(":
+            depth += 1
+        elif character == ")":
+            depth -= 1
+        elif depth == 0 and expression[index : index + len(separator)] == separator:
+            parts.append(expression[start:index])
+            index += len(separator)
+            start = index
+            continue
+        index += 1
+    parts.append(expression[start:])
+    return parts
+
+
+def _unwrap_group(clause: str) -> str | None:
+    """Return the contents of a fully parenthesised clause, or ``None``.
+
+    Args:
+        clause: A single top-level clause.
+
+    Returns:
+        The inner expression when the clause is one balanced group, otherwise
+        ``None``. ``(a) OR (b)`` is deliberately *not* unwrapped: its first
+        ``(`` does not pair with its last ``)``.
+    """
+    if not (clause.startswith("(") and clause.endswith(")")):
+        return None
+    depth = 0
+    for index, character in enumerate(clause):
+        if character == "(":
+            depth += 1
+        elif character == ")":
+            depth -= 1
+            if depth == 0:
+                return clause[1:-1] if index == len(clause) - 1 else None
+    return None
 
 
 def _unquote(literal: str) -> str:
@@ -163,6 +230,16 @@ def _matches_clause(row: dict[str, Any], clause: str) -> bool:
     if clause == _MATCH_NOTHING_CLAUSE:
         return False
 
+    # A parenthesised group is a disjunction of conjunctions of the leaf shapes
+    # below — which is exactly what a collection selection is, and nothing else
+    # emits one. Recursing keeps this a composition of modelled shapes rather
+    # than a second, looser parser: an unrecognised leaf still raises.
+    group = _unwrap_group(clause)
+    if group is not None:
+        return any(
+            _matches_conjunction(row, part) for part in _split_top_level(group, _OR_SEPARATOR)
+        )
+
     id_match = _ID_FILTER_PATTERN.match(clause)
     if id_match is not None:
         return bool(row["id"] == _unquote(id_match.group("value")))
@@ -173,7 +250,8 @@ def _matches_clause(row: dict[str, Any], clause: str) -> bool:
             _unquote(literal)
             for literal in _SQL_LITERAL_PATTERN.findall(membership_match.group("literals"))
         }
-        return bool(row[membership_match.group("column")] in wanted)
+        present = row[membership_match.group("column")] in wanted
+        return not present if membership_match.group("negated") else bool(present)
 
     caption_match = _CAPTION_FILTER_PATTERN.match(clause)
     if caption_match is not None:
@@ -182,6 +260,21 @@ def _matches_clause(row: dict[str, Any], clause: str) -> bool:
         return needle in haystack
 
     raise AssertionError(f"FakeTable cannot evaluate filter clause {clause!r}")
+
+
+def _matches_conjunction(row: dict[str, Any], expression: str) -> bool:
+    """Evaluate a conjunction of clauses against a row.
+
+    Args:
+        row: Candidate row.
+        expression: One or more clauses joined with ``AND``.
+
+    Returns:
+        Whether the row satisfies every clause.
+    """
+    return all(
+        _matches_clause(row, clause) for clause in _split_top_level(expression, _CLAUSE_SEPARATOR)
+    )
 
 
 class FakeQuery:
@@ -285,7 +378,7 @@ class FakeQuery:
         Returns:
             Whether the row satisfies every clause.
         """
-        return all(_matches_clause(row, clause) for clause in expression.split(_CLAUSE_SEPARATOR))
+        return _matches_conjunction(row, expression)
 
     def _project(self, row: dict[str, Any]) -> dict[str, Any]:
         """Return only the selected columns, mirroring a real projection."""
@@ -435,6 +528,40 @@ def data_dir(tmp_path: Path) -> Path:
     (tmp_path / "images").mkdir()
     (tmp_path / "lancedb").mkdir()
     return tmp_path
+
+
+#: Body of every fixture JPEG. Not a real image — nothing decodes these; the
+#: archive endpoint copies bytes through verbatim. Distinct per file so a test
+#: can assert the right bytes landed under the right name.
+def _image_bytes(file_name: str) -> bytes:
+    """Return deterministic placeholder content for one fixture image."""
+    return f"JPEG-{file_name}".encode()
+
+
+@pytest.fixture
+def written_images(data_dir: Path, image_rows: list[dict[str, Any]]) -> dict[str, bytes]:
+    """Write a real file for each fixture row, for the archive endpoint.
+
+    The ``data_dir`` fixture deliberately leaves ``images/`` empty, because no
+    other test touches the filesystem. The ZIP endpoint is the first that reads
+    it, so these tests need actual bytes on disk. They are read per request
+    rather than at startup, so this fixture composes with ``client`` in any
+    order.
+
+    Args:
+        data_dir: The temporary data layout.
+        image_rows: Rows the table serves, whose ``file_name`` values are used.
+
+    Returns:
+        The written content, keyed by file name.
+    """
+    written: dict[str, bytes] = {}
+    for row in image_rows:
+        file_name = str(row["file_name"])
+        payload = _image_bytes(file_name)
+        (data_dir / "images" / file_name).write_bytes(payload)
+        written[file_name] = payload
+    return written
 
 
 #: Positions for the fixture rows, as ``scripts/project.py`` would write them.

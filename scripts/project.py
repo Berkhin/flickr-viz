@@ -20,15 +20,20 @@ for honesty — reports how much of the variance those two directions actually
 capture. On Flickr8k that is about 14%, which is *low*: the map shows broad
 structure, not tight clusters. The UI prints the number for exactly this reason.
 
-``tsne`` produces far more legible clusters by preserving local neighbourhoods,
-at the cost of a minute or two of CPU and of any global meaning — in a t-SNE
-plot, distances between clusters and the size of clusters are not
-interpretable. Use it to *find* groups, and PCA to reason about spread.
+``tsne`` produces far more legible clusters by preserving local neighbourhoods:
+measured on this corpus it keeps 32.1% of each image's true ten nearest
+neighbours against PCA's 2.4%. It costs about 18 seconds — the 50-dimensional
+pre-reduction below is what makes it that cheap — and it cannot report its own
+distortion, which is the reason it is not the default. Cluster *sizes* and the
+gaps between clusters still are not interpretable. Use it to *find* groups, and
+PCA to reason about spread.
 
 Typical use::
 
-    python scripts/project.py                 # PCA, ~1 s
-    python scripts/project.py --method tsne   # t-SNE, ~1-3 min on this CPU
+    python scripts/project.py                 # PCA, ~0.5 s
+    python scripts/project.py --method tsne   # t-SNE, ~18 s on this CPU
+
+``docker/projection.sh`` swaps the two in a running container, for a demo.
 """
 
 from __future__ import annotations
@@ -112,7 +117,9 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--seed",
         type=int,
         default=DEFAULT_SEED,
-        help="Random seed, so a t-SNE run is reproducible.",
+        help="t-SNE random seed. Currently inert: with init='pca' there is no "
+        "randomness left to control, and every seed yields identical output. "
+        "Kept because it is what would matter if init ever became 'random'.",
     )
     parser.add_argument(
         "--data-dir",

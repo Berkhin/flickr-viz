@@ -5,6 +5,16 @@
 line-length = 100
 target-version = "py312"
 src = ["backend", "scripts"]
+# tmp/ holds git-ignored scratch benchmarks and one-off probes, not deliverable
+# code. `ruff check .` already skips it via respect-gitignore, but the editor's
+# language server lints whatever file is open regardless — so without an
+# explicit exclusion the editor reports 325 errors the command line does not.
+extend-exclude = ["tmp"]
+# Ruff lints paths passed to it *explicitly* even when they are excluded, and an
+# editor's language server passes the open file explicitly. Without this the
+# exclusion above would hold for `ruff check .` and do nothing in the editor,
+# which is the disagreement these settings exist to prevent.
+force-exclude = true
 
 [tool.ruff.lint]
 select = [

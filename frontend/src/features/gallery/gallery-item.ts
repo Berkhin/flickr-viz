@@ -16,7 +16,10 @@ export type GalleryItem = {
   imageUrl: string
   /** Alternative text; a caption when the payload carried one. */
   alt: string
+  /** The dataset's own partition. Immutable ground truth. */
   split: string
+  /** Effective collection. Equal to `split` unless the image was moved. */
+  collection: string
   /** Cosine similarity — present only for search hits. */
   score?: number
   /**
@@ -45,6 +48,7 @@ export function galleryItemFromSummary(summary: ImageSummary): GalleryItem {
     imageUrl: resolveImageUrl(summary.image_url),
     alt: fallbackAlt(summary),
     split: summary.split,
+    collection: summary.collection,
   }
 }
 
@@ -60,6 +64,7 @@ export function galleryItemFromSearchResult(result: SearchResult): GalleryItem {
     imageUrl: resolveImageUrl(image.image_url),
     alt: firstCaption ?? fallbackAlt(image),
     split: image.split,
+    collection: image.collection,
     score,
     detail: image,
   }

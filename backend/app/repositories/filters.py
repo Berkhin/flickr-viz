@@ -16,6 +16,17 @@ The dialect notes below were each confirmed by executing them against the real
 * ``IN`` accepts a parenthesised list of quoted literals.
 * ``false`` is accepted as a standalone predicate and matches nothing, which is
   what an empty id restriction has to compile to.
+* The collection group below — ``(split IN (…) AND id NOT IN (…)) OR id IN (…)``
+  — parses, counts and, critically, works as a **vector pre-filter**. An ``OR``
+  inside a pre-filter was not something to assume; it was run against the real
+  table before this code was written. See ``docs/api.md``.
+
+**Cost note.** The collection group embeds two id lists as literals on every
+filtered query. Both are bounded by the number of images the user has *moved*,
+not by the corpus, so in normal use they are a handful of ids. A user who
+re-partitions the entire corpus would produce a predicate of a few hundred
+kilobytes. That is not pre-optimised here; measure before trading it for a
+materialised id set, which is correct but pays a full scan.
 """
 
 from __future__ import annotations
@@ -23,7 +34,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import Final
 
-from app.models.domain import ImageFilter
+from app.models.domain import CollectionSelection, ImageFilter
 
 #: Escape character introduced by :func:`escape_like_pattern` and declared to
 #: the engine with ``ESCAPE``. Backslash is conventional, and SQL string
@@ -109,7 +120,60 @@ def build_filter_expression(image_filter: ImageFilter | None) -> str | None:
             build_id_membership_expression(image_filter.ids) if image_filter.ids else MATCH_NOTHING
         )
 
+    if image_filter.collection_selection is not None:
+        clauses.append(build_collection_expression(image_filter.collection_selection))
+
     return " AND ".join(clauses)
+
+
+def build_collection_expression(selection: CollectionSelection) -> str:
+    """Build the predicate for a collection selection.
+
+    A collection is "the image's split, unless an override says otherwise", so
+    the predicate has two branches::
+
+        ( split IN (split_names) AND id NOT IN (excluded) )  OR  id IN (moved_in)
+
+    An image with no override matches iff its split is selected. One overridden
+    *into* a selected collection is re-added by the right branch whatever its
+    split. One overridden *out of* a selected built-in is removed by
+    ``excluded``.
+
+    The **parentheses around the whole group are load-bearing**. ``AND`` binds
+    tighter than ``OR``, so without them the caller's ``" AND ".join`` produces
+    ``… OR id IN (…) AND caption LIKE …``, which the engine reads as
+    ``… OR (id IN (…) AND caption LIKE …)`` — the caption filter applies only to
+    the moved-in branch and every other selected image comes back unfiltered.
+    Measured against the real corpus: a ``train`` + ``dog`` query returns 1 527
+    rows parenthesised and 5 999 without. It is silent, and it is wrong in the
+    direction that looks like success.
+
+    Args:
+        selection: The resolved selection.
+
+    Returns:
+        A predicate, always parenthesised or otherwise safe to ``AND`` with its
+        neighbours.
+    """
+    if not selection.split_names:
+        # No built-in selected, so nothing is reachable via the split column;
+        # only explicitly moved-in ids can match.
+        if not selection.moved_in_ids:
+            return MATCH_NOTHING
+        return build_id_membership_expression(selection.moved_in_ids)
+
+    split_clause = f"split IN ({_quoted_list(selection.split_names)})"
+    if selection.excluded_ids:
+        split_clause = f"{split_clause} AND id NOT IN ({_quoted_list(selection.excluded_ids)})"
+
+    if not selection.moved_in_ids:
+        # With no overrides in play this is byte-identical to the split-only
+        # predicate emitted before collections existed — the no-regression
+        # guarantee that makes this change additive.
+        return split_clause if not selection.excluded_ids else f"({split_clause})"
+
+    moved_in = build_id_membership_expression(selection.moved_in_ids)
+    return f"(({split_clause}) OR {moved_in})"
 
 
 def build_id_equality_expression(image_id: str) -> str:

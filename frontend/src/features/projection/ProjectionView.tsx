@@ -5,6 +5,7 @@ import { Map as MapIcon, X } from 'lucide-react'
 import { EmptyState, ErrorNotice } from '@/components/StatusPanel'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
+import { MoveToCollectionMenu } from '@/features/collections/MoveToCollectionMenu'
 import { ExportButton } from '@/features/export/ExportButton'
 import type { ImageFilter } from '@/features/filters/image-filter'
 import type { GalleryItem } from '@/features/gallery/gallery-item'
@@ -145,6 +146,15 @@ export function ProjectionView({ filter, target, onSelect }: ProjectionViewProps
                 <X aria-hidden="true" />
                 Clear
               </Button>
+              {/*
+                The primary bulk-move surface, and nearly free: the map already
+                owns a box selection and already derives `selectedIds` for the
+                export button beside it. Re-partitioning a corpus one image at a
+                time through the inspector is not a workflow anyone would use;
+                lassoing a cluster on the embedding map and moving it is the
+                point of having a map at all.
+              */}
+              <MoveToCollectionMenu ids={selectedIds} onMoved={() => setSelected(new Set())} />
               <ExportButton scope={{ filter, ids: selectedIds }} />
             </>
           )}
@@ -170,6 +180,11 @@ export function ProjectionView({ filter, target, onSelect }: ProjectionViewProps
               imageUrl: '',
               alt: `Flickr8k image ${point.id}`,
               split: point.split,
+              // The map colours by ground-truth split and carries no collection
+              // (see ProjectionPoint in the backend's domain model), so the
+              // split is the truthful seed. The inspector fetches the real
+              // effective collection with the record.
+              collection: point.split,
             })
           }
         />

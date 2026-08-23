@@ -24,6 +24,7 @@ from app.models.domain import (
 )
 from app.repositories.analysis_repository import AnalysisRepository
 from app.repositories.image_repository import ImageRepository
+from app.services.collection_service import CollectionService
 
 
 class DatasetService:
@@ -32,30 +33,42 @@ class DatasetService:
     def __init__(
         self,
         repository: ImageRepository,
+        collections: CollectionService,
         analysis: AnalysisRepository | None = None,
     ) -> None:
         """Bind the service to its sources.
 
         Args:
             repository: Source of image records.
+            collections: The user's partition overlay, used to stamp each
+                record's effective collection.
             analysis: Data-quality measurements, when the offline pass has been
                 run. Optional throughout: every method below degrades to the
                 pre-analysis answer rather than failing.
         """
         self._repository = repository
+        self._collections = collections
         self._analysis = analysis
 
     async def get_stats(self) -> DatasetStats:
         """Compute corpus-level counts for the dashboard.
 
+        ``images_by_split`` and ``images_by_collection`` are reported side by
+        side on purpose: the first is the dataset's own partition and never
+        moves, the second is the researcher's. Seeing them diverge is how a
+        re-partition stays legible instead of quietly redefining what "test set"
+        means.
+
         Returns:
-            Total row count plus a per-split breakdown.
+            Total row count plus per-split and per-collection breakdowns.
         """
         total = await anyio.to_thread.run_sync(self._repository.count)
         by_split = await anyio.to_thread.run_sync(self._repository.count_by_split)
+        by_collection = await self._collections.size_by_collection()
         return DatasetStats(
             total_images=total,
             images_by_split=by_split,
+            images_by_collection=by_collection,
             near_duplicate_images=(
                 None if self._analysis is None else len(self._analysis.ids_for("near-duplicate"))
             ),
@@ -97,7 +110,7 @@ class DatasetService:
         if limit < 1:
             raise ValueError("limit must be positive")
 
-        items = await anyio.to_thread.run_sync(
+        rows = await anyio.to_thread.run_sync(
             partial(
                 self._repository.list_summaries,
                 offset=offset,
@@ -105,6 +118,8 @@ class DatasetService:
                 image_filter=image_filter,
             )
         )
+        overlay = await self._collections.overlay()
+        items = [overlay.decorate_summary(summary) for summary in rows]
         corpus_total = await anyio.to_thread.run_sync(self._repository.count)
         # Only pay for the second scan when a filter could actually change the
         # answer; unfiltered, the two counts are the same number by definition.
@@ -140,7 +155,8 @@ class DatasetService:
         detail = await anyio.to_thread.run_sync(self._repository.get_by_id, image_id)
         if detail is None:
             raise ImageNotFoundError(image_id)
+        overlay = await self._collections.overlay()
         return InspectedImage(
-            detail=detail,
+            detail=overlay.decorate_detail(detail),
             analysis=None if self._analysis is None else self._analysis.get(image_id),
         )

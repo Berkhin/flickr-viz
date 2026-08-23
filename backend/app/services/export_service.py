@@ -32,6 +32,7 @@ from app.models.domain import (
 from app.repositories.analysis_repository import AnalysisRepository
 from app.repositories.image_repository import ImageRepository
 from app.repositories.projection_repository import ProjectionRepository
+from app.services.collection_service import CollectionService
 from app.services.search_service import SearchService
 
 LOGGER: Final = logging.getLogger(__name__)
@@ -48,10 +49,15 @@ _PAGE_SIZE: Final = 500
 #: JSONL carries the list verbatim if a future corpus ever exceeds this.
 _CSV_CAPTION_COLUMNS: Final = 5
 
+#: Column order for the manifest. ``collection`` sits beside ``split`` rather
+#: than replacing it: a researcher exporting a re-partitioned corpus needs the
+#: working assignment *and* the ground truth in the same file, because the
+#: leakage figures in ``analysis.json`` are computed from the latter.
 _CSV_HEADER: Final = [
     "id",
     "file_name",
     "split",
+    "collection",
     "score",
     "x",
     "y",
@@ -70,6 +76,7 @@ class ExportService:
         self,
         repository: ImageRepository,
         search_service: SearchService,
+        collections: CollectionService,
         projection: ProjectionRepository | None = None,
         analysis: AnalysisRepository | None = None,
     ) -> None:
@@ -80,6 +87,9 @@ class ExportService:
             search_service: Used only by the ranked mode, so that an exported
                 ranking is reproducible from the request rather than from
                 whatever the client happened to have on screen.
+            collections: The user's partition overlay. Only the two
+                repository-backed modes need it — the ranked modes go through
+                the search service, which has already stamped its hits.
             projection: Map coordinates, when they exist. Optional because the
                 export is useful without them; the ``x``/``y`` columns are then
                 simply empty rather than the endpoint failing.
@@ -90,6 +100,7 @@ class ExportService:
         """
         self._repository = repository
         self._search_service = search_service
+        self._collections = collections
         self._projection = projection
         self._analysis = analysis
 
@@ -128,7 +139,7 @@ class ExportService:
         Yields:
             Chunks of the finished document, header first for CSV.
         """
-        records = self._select(
+        records = self.iter_records(
             image_filter=image_filter,
             image_ids=image_ids,
             query=query,
@@ -136,13 +147,13 @@ class ExportService:
             limit=limit,
         )
         if export_format == "csv":
-            async for chunk in _render_csv(records):
+            async for chunk in render_csv(records):
                 yield chunk
             return
         async for chunk in _render_jsonl(records):
             yield chunk
 
-    def _select(
+    def iter_records(
         self,
         *,
         image_filter: ImageFilter,
@@ -158,6 +169,22 @@ class ExportService:
         wins; the filter is deliberately *not* re-applied to it, because the
         client selected those exact images and silently dropping some would be
         surprising.
+
+        Public rather than private because
+        :class:`~app.services.archive_service.ArchiveService` selects images by
+        exactly these four modes. Duplicating the precedence rules there would
+        mean two places that could disagree about what "the current selection"
+        means, which is worse than one shared entry point.
+
+        Args:
+            image_filter: Narrowing for the ranked and whole-slice modes.
+            image_ids: Explicit selection, highest precedence.
+            query: Free-text query for a ranked export.
+            similar_to_image_id: Export this image's neighbours, ranked.
+            limit: Row ceiling for the ranked modes.
+
+        Returns:
+            An async iterator over the selected records.
         """
         if image_ids:
             return self._iter_selected(image_ids)
@@ -174,13 +201,14 @@ class ExportService:
         order, and the store would return them in scan order.
         """
         found = await anyio.to_thread.run_sync(self._repository.get_many_by_id, image_ids)
+        overlay = await self._collections.overlay()
         missing = 0
         for image_id in image_ids:
             detail = found.get(image_id)
             if detail is None:
                 missing += 1
                 continue
-            yield self._record(detail)
+            yield self._record(overlay.decorate_detail(detail))
         if missing:
             LOGGER.warning("Export skipped %d id(s) not present in the index", missing)
 
@@ -208,6 +236,7 @@ class ExportService:
 
     async def _iter_slice(self, image_filter: ImageFilter) -> AsyncIterator[ExportRecord]:
         """Yield every record matching the filter, a page at a time."""
+        overlay = await self._collections.overlay()
         offset = 0
         while True:
             page = await anyio.to_thread.run_sync(
@@ -221,7 +250,7 @@ class ExportService:
             if not page:
                 return
             for detail in page:
-                yield self._record(detail)
+                yield self._record(overlay.decorate_detail(detail))
             if len(page) < _PAGE_SIZE:
                 return
             offset += len(page)
@@ -250,12 +279,23 @@ def _format_analysis(analysis: ImageAnalysis | None) -> tuple[str, str, str]:
     )
 
 
-async def _render_csv(records: AsyncIterator[ExportRecord]) -> AsyncIterator[str]:
+async def render_csv(records: AsyncIterator[ExportRecord]) -> AsyncIterator[str]:
     """Serialise records as CSV, one row per image.
 
     Uses :mod:`csv` rather than string joining so that a caption containing a
     comma, a quote or a newline — Flickr8k has all three — is quoted correctly
     instead of corrupting the file.
+
+    Public because :class:`~app.services.archive_service.ArchiveService` embeds
+    the same table as ``manifest.csv`` inside its ZIP. One renderer means the
+    manifest in the archive and the manifest downloaded on its own cannot
+    disagree about columns.
+
+    Args:
+        records: The records to serialise.
+
+    Yields:
+        The header row, then one row per record.
     """
     buffer = io.StringIO()
     writer = csv.writer(buffer)
@@ -278,6 +318,7 @@ async def _render_csv(records: AsyncIterator[ExportRecord]) -> AsyncIterator[str
                 record.image.id,
                 record.image.file_name,
                 record.image.split,
+                record.image.collection,
                 _format_score(record.score),
                 *_format_position(record.position),
                 *_format_analysis(record.analysis),
@@ -295,6 +336,7 @@ async def _render_jsonl(records: AsyncIterator[ExportRecord]) -> AsyncIterator[s
             "id": record.image.id,
             "file_name": record.image.file_name,
             "split": record.image.split,
+            "collection": record.image.collection,
             "captions": record.image.captions,
         }
         if record.score is not None:

@@ -11,6 +11,7 @@ Framework-agnostic (CLAUDE.md §4.1) — no FastAPI import anywhere below.
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from functools import partial
 from typing import Final, cast
 
@@ -22,6 +23,7 @@ from sentence_transformers import SentenceTransformer
 from app.exceptions import ImageNotFoundError
 from app.models.domain import ImageFilter, SearchHit
 from app.repositories.image_repository import ImageRepository
+from app.services.collection_service import CollectionService
 
 LOGGER: Final = logging.getLogger(__name__)
 
@@ -34,6 +36,7 @@ class SearchService:
         repository: ImageRepository,
         model: SentenceTransformer,
         device: str,
+        collections: CollectionService,
     ) -> None:
         """Bind the service to its index and encoder.
 
@@ -41,10 +44,25 @@ class SearchService:
             repository: Source of vectors to rank.
             model: The CLIP bi-encoder, loaded once at application startup.
             device: Torch device for the forward pass; always ``"cpu"`` here.
+            collections: The user's partition overlay, used to stamp each hit's
+                effective collection.
         """
         self._repository = repository
         self._model = model
         self._device = device
+        self._collections = collections
+
+    async def _decorate(self, hits: list[SearchHit]) -> list[SearchHit]:
+        """Stamp the effective collection onto each hit's image.
+
+        Args:
+            hits: Ranked results straight from the repository.
+
+        Returns:
+            The same hits with ``image.collection`` resolved.
+        """
+        overlay = await self._collections.overlay()
+        return [replace(hit, image=overlay.decorate_detail(hit.image)) for hit in hits]
 
     async def search(
         self,
@@ -70,7 +88,7 @@ class SearchService:
             partial(self._repository.search_by_vector, vector, limit, image_filter)
         )
         LOGGER.debug("Query %r returned %d hit(s)", query, len(hits))
-        return hits
+        return await self._decorate(hits)
 
     async def search_by_image(
         self,
@@ -107,7 +125,7 @@ class SearchService:
         )
         neighbours = [hit for hit in hits if hit.image.id != image_id][:limit]
         LOGGER.debug("Image %r returned %d neighbour(s)", image_id, len(neighbours))
-        return neighbours
+        return await self._decorate(neighbours)
 
     def _encode_query(self, query: str) -> NDArray[np.float32]:
         """Project a text query into CLIP's shared image/text space.

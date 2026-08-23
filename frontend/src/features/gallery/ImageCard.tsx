@@ -44,9 +44,25 @@ export function ImageCard({ item, onSelect }: ImageCardProps): JSX.Element {
         </Badge>
       )}
 
+      {/*
+        The *effective* collection, not the split. Without this the whole
+        re-partition is invisible in the grid — the one view a researcher spends
+        most of their time in. Presentational only: the card is itself a
+        <button>, so nothing interactive may nest inside it.
+      */}
       <Badge variant="secondary" className="absolute right-1.5 bottom-1.5 opacity-90">
-        {item.split}
+        {item.collection}
       </Badge>
+
+      {item.collection !== item.split && (
+        <Badge
+          variant="outline"
+          className="absolute top-1.5 right-1.5 bg-background/80 opacity-90"
+          title={`Moved out of the ${item.split} split`}
+        >
+          {item.split} →
+        </Badge>
+      )}
     </button>
   )
 }

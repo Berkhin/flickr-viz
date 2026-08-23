@@ -13,13 +13,15 @@ literals buried in ``Field`` calls, so the limits are greppable and stated once.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Annotated, Final
+from typing import Annotated, Final, Self
 from urllib.parse import quote
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from app.models.domain import (
     CaptionRetrieval,
+    Collection,
+    CollectionKind,
     DatasetStats,
     ExportFormat,
     ImageAnalysis,
@@ -82,6 +84,39 @@ CaptionNeedle = Annotated[
     StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_CAPTION_FILTER_LENGTH),
 ]
 
+#: Collection ids are either a split name (for the three built-ins) or a
+#: ``uuid4`` hex string. Deliberately *not* reusing ``SPLIT_NAME_PATTERN``,
+#: which is ``^[a-z]+$`` and would reject every digit in a uuid. The constraint
+#: matters because a built-in's id reaches the store's filter expression through
+#: ``split IN (…)`` — a user collection's id never does, but a single type for
+#: both is one fewer thing to get wrong.
+COLLECTION_ID_PATTERN: Final = r"^[a-z0-9_-]+$"
+
+CollectionId = Annotated[
+    str, StringConstraints(pattern=COLLECTION_ID_PATTERN, min_length=1, max_length=64)
+]
+
+#: Longest accepted collection name. Long enough for a descriptive label
+#: ("holdout — cross-split duplicates"), short enough to render as a chip.
+MAX_COLLECTION_NAME_LENGTH: Final = 64
+
+#: Collection names are free text: they never reach a query expression, because
+#: every write goes through a bound parameter and every read matches on id.
+#: Whitespace is stripped so " train" cannot masquerade as a second "train".
+CollectionName = Annotated[
+    str,
+    StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_COLLECTION_NAME_LENGTH),
+]
+
+#: Ceiling on one move request. Matches ``MAX_EXPORT_IDS`` because both are fed
+#: by the same gesture — a box drawn on the projection map.
+MAX_COLLECTION_MOVE_IDS: Final = 5000
+
+#: Ceiling on a ZIP download. Roughly 8 000 Flickr8k JPEGs at a few hundred KB
+#: each is about a gigabyte; this keeps a mis-click from starting that. The
+#: effective value is ``Settings.max_archive_images``, which this bounds.
+MAX_ARCHIVE_IMAGES: Final = 8000
+
 
 def _build_image_url(file_name: str, images_url_prefix: str) -> str:
     """Compose the browser-facing URL for a stored image.
@@ -115,7 +150,10 @@ class ImageSummaryResponse(_ApiModel):
 
     id: str = Field(description="Flickr photo id.")
     file_name: str = Field(description="Basename of the JPEG on disk.")
-    split: str = Field(description="Dataset split the image belongs to.")
+    split: str = Field(description="Dataset split the image belongs to. Immutable ground truth.")
+    collection: str = Field(
+        description="Collection the image currently sits in. Equals split unless it was moved."
+    )
     image_url: str = Field(description="Root-relative URL serving the full-size JPEG.")
 
     @classmethod
@@ -125,6 +163,7 @@ class ImageSummaryResponse(_ApiModel):
             id=summary.id,
             file_name=summary.file_name,
             split=summary.split,
+            collection=summary.collection,
             image_url=_build_image_url(summary.file_name, images_url_prefix),
         )
 
@@ -134,7 +173,10 @@ class ImageDetailResponse(_ApiModel):
 
     id: str = Field(description="Flickr photo id.")
     file_name: str = Field(description="Basename of the JPEG on disk.")
-    split: str = Field(description="Dataset split the image belongs to.")
+    split: str = Field(description="Dataset split the image belongs to. Immutable ground truth.")
+    collection: str = Field(
+        description="Collection the image currently sits in. Equals split unless it was moved."
+    )
     image_url: str = Field(description="Root-relative URL serving the full-size JPEG.")
     captions: list[str] = Field(description="Human reference captions, normally five.")
     caption_count: int = Field(description="Number of captions present on this record.")
@@ -146,6 +188,7 @@ class ImageDetailResponse(_ApiModel):
             id=detail.id,
             file_name=detail.file_name,
             split=detail.split,
+            collection=detail.collection,
             image_url=_build_image_url(detail.file_name, images_url_prefix),
             captions=detail.captions,
             caption_count=len(detail.captions),
@@ -250,7 +293,11 @@ class DatasetStatsResponse(_ApiModel):
 
     total_images: int = Field(description="Total rows in the index.")
     images_by_split: dict[str, int] = Field(
-        description="Row count per split. Only splits present in the index are listed."
+        description="Row count per split. Only splits present in the index are listed. "
+        "Unaffected by collection moves — this is the dataset's own partition."
+    )
+    images_by_collection: dict[str, int] = Field(
+        description="Row count per effective collection, keyed by collection id. Reflects moves."
     )
     projection_available: bool = Field(
         description="Whether GET /projection will succeed. Lets the client hide the map view "
@@ -283,6 +330,7 @@ class DatasetStatsResponse(_ApiModel):
         return cls(
             total_images=stats.total_images,
             images_by_split=stats.images_by_split,
+            images_by_collection=stats.images_by_collection,
             projection_available=projection_available,
             analysis_available=analysis_available,
             near_duplicate_images=stats.near_duplicate_images,
@@ -378,6 +426,10 @@ class SearchRequest(_ApiModel):
     quality_flag: QualityFlag | None = Field(
         default=None, description="Restrict ranking to a data-quality finding."
     )
+    collections: list[CollectionId] = Field(
+        default_factory=list,
+        description="Restrict ranking to these collections. Empty means every collection.",
+    )
 
     @model_validator(mode="after")
     def _exactly_one_target(self) -> SearchRequest:
@@ -405,6 +457,7 @@ class SearchRequest(_ApiModel):
             splits=tuple(self.splits),
             caption_contains=self.caption_contains,
             quality_flag=self.quality_flag,
+            collections=tuple(self.collections),
         )
 
 
@@ -459,8 +512,8 @@ class SearchResponse(_ApiModel):
         )
 
 
-class ExportRequest(_ApiModel):
-    """A manifest to generate from the current selection.
+class _SelectionRequest(_ApiModel):
+    """The corpus selection shared by the manifest and archive endpoints.
 
     Three mutually exclusive sources, in precedence order:
 
@@ -472,14 +525,15 @@ class ExportRequest(_ApiModel):
     The filter applies to cases 2 and 3. It is deliberately *not* re-applied to
     an explicit id list: the user picked those images, and quietly dropping some
     of them because a filter moved underneath would be a surprise.
+
+    Extracted as a base because ``POST /export`` and ``POST /export/images``
+    answer the same question — "which images?" — and differ only in what they
+    emit. Two copies of these fields would be two places for the precedence
+    rules to drift apart.
     """
 
     model_config = ConfigDict(extra="forbid")
 
-    format: ExportFormat = Field(
-        default="csv",
-        description="csv for spreadsheets and pandas; jsonl to keep captions as a list.",
-    )
     ids: Annotated[list[ImageId], Field(max_length=MAX_EXPORT_IDS)] = Field(
         default_factory=list,
         description="Explicit selection, exported in the order given. Wins over query and filter.",
@@ -508,13 +562,17 @@ class ExportRequest(_ApiModel):
     quality_flag: QualityFlag | None = Field(
         default=None, description="Restrict to a data-quality finding."
     )
+    collections: list[CollectionId] = Field(
+        default_factory=list,
+        description="Restrict to these collections. Empty means every collection.",
+    )
     image_id: ImageId | None = Field(
         default=None,
         description="Export the neighbours of this image, ranked. Mutually exclusive with query.",
     )
 
     @model_validator(mode="after")
-    def _one_ranking_target_at_most(self) -> ExportRequest:
+    def _one_ranking_target_at_most(self) -> Self:
         """Reject a request that asks for two different rankings at once.
 
         Raises:
@@ -530,7 +588,98 @@ class ExportRequest(_ApiModel):
             splits=tuple(self.splits),
             caption_contains=self.caption_contains,
             quality_flag=self.quality_flag,
+            collections=tuple(self.collections),
         )
+
+
+class ExportRequest(_SelectionRequest):
+    """A CSV or JSONL manifest to generate from the current selection."""
+
+    format: ExportFormat = Field(
+        default="csv",
+        description="csv for spreadsheets and pandas; jsonl to keep captions as a list.",
+    )
+
+
+class ImageArchiveRequest(_SelectionRequest):
+    """The same selection, delivered as a ZIP of the original JPEGs.
+
+    Adds no fields — only a tighter ceiling on the ranked mode. Verified against
+    the installed pydantic 2.13.4 that a subclass may override an inherited
+    field's default and that its own bound is re-applied.
+    """
+
+    limit: int = Field(
+        default=DEFAULT_EXPORT_ROWS,
+        ge=1,
+        le=MAX_ARCHIVE_IMAGES,
+        description="Row ceiling for a ranked archive. Ignored by the other two modes.",
+    )
+
+
+class CollectionResponse(_ApiModel):
+    """One partition of the corpus as the researcher sees it."""
+
+    id: str = Field(
+        description="Stable id. For a built-in this is the dataset split name; for a user "
+        "collection, a uuid4 hex string."
+    )
+    name: str = Field(description="Display name, unique case-insensitively.")
+    kind: CollectionKind = Field(
+        description="builtin for the dataset's own splits, user for created ones. Only user "
+        "collections can be renamed or deleted."
+    )
+    size: int = Field(description="Images currently in this collection, overrides applied.")
+
+    @classmethod
+    def from_domain(cls, collection: Collection) -> CollectionResponse:
+        """Map an internal collection onto its wire representation."""
+        return cls(
+            id=collection.id,
+            name=collection.name,
+            kind=collection.kind,
+            size=collection.size,
+        )
+
+
+class CollectionCreateRequest(_ApiModel):
+    """A new user collection."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: CollectionName = Field(description="Display name for the new collection.")
+
+
+class CollectionRenameRequest(_ApiModel):
+    """A new name for an existing user collection."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: CollectionName = Field(description="Replacement display name.")
+
+
+class CollectionMoveRequest(_ApiModel):
+    """Images to move into a collection."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ids: Annotated[list[ImageId], Field(max_length=MAX_COLLECTION_MOVE_IDS)] = Field(
+        default_factory=list,
+        description="Images to move. Ids not in the index are reported back, not stored.",
+    )
+
+
+class CollectionMoveResponse(_ApiModel):
+    """What a move actually did.
+
+    Reported rather than inferred: a client that moved 300 lassoed points needs
+    to know whether any of them were already there or are not in the index,
+    and a bare 204 would make both invisible.
+    """
+
+    moved: int = Field(description="Images whose collection changed.")
+    unchanged: int = Field(description="Images already in the target collection.")
+    unknown: list[str] = Field(description="Requested ids that are not in the index. Not stored.")
 
 
 class ErrorResponse(_ApiModel):

@@ -46,12 +46,17 @@ def _configure_cors(app: FastAPI, settings: Settings) -> None:
     enabling it would only force Starlette to echo a specific origin instead of
     a wildcard for no benefit. Methods and headers are listed rather than
     wildcarded so the preflight response says exactly what is allowed.
+
+    ``PATCH`` and ``DELETE`` are here for the collection endpoints. Omitting
+    them does not fail loudly: the request never leaves the browser, and the
+    console reports a CORS error that names nothing useful about which method
+    was refused.
     """
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list(settings.cors_allow_origins),
         allow_credentials=False,
-        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Content-Type"],
     )
 

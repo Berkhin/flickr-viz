@@ -32,7 +32,14 @@ not the application.
 | `GET` | `/api/dataset/{id}` | One image: `{image, analysis}`; `404` if absent |
 | `POST` | `/api/search` | CLIP search by text or by example; body carries exactly one of `query` / `image_id` |
 | `GET` | `/api/projection` | Every image's 2-D position and filter-match flag; `404` if not computed |
-| `POST` | `/api/export` | CSV/JSONL manifest; body `{"format", "ids", "query", "limit", "splits", "caption_contains"}` |
+| `POST` | `/api/export` | CSV/JSONL manifest; body `{"format", "ids", "query", "limit", "splits", "collections", "caption_contains"}` |
+| `POST` | `/api/export/images` | The selected images as a ZIP of JPEGs, manifest included; `413` above the cap |
+| `GET` | `/api/collections` | Every collection with its current size, built-ins first |
+| `POST` | `/api/collections` | Create one; `201`, or `409` on a duplicate name |
+| `PATCH` | `/api/collections/{id}` | Rename; `409` duplicate, `403` built-in, `404` unknown |
+| `DELETE` | `/api/collections/{id}` | `204`; `403` built-in; members revert to their split |
+| `POST` | `/api/collections/{id}/images` | Move images in; returns `{moved, unchanged, unknown}` |
+| `DELETE` | `/api/collections/{id}/images/{image_id}` | Drop one override; the image returns to its split |
 | `GET` | `/images/{file_name}` | Original JPEGs, served by `StaticFiles` |
 
 Every image object carries a root-relative `image_url` (e.g. `/images/123_abc.jpg`), so
@@ -41,12 +48,13 @@ response is valid whether the browser reaches the API directly or through the Vi
 
 ### Filtering
 
-`GET /api/dataset` and `GET /api/projection` take `split` (repeatable), `caption_contains`
-and `quality_flag`; `POST /api/search` and `POST /api/export` take the same three as
-`splits`, `caption_contains` and `quality_flag` in the body. All four resolve to one `ImageFilter` domain
-object, and only `app/repositories/filters.py` turns it into SQL.
+`GET /api/dataset` and `GET /api/projection` take `split` (repeatable), `collection`
+(repeatable), `caption_contains` and `quality_flag`; `POST /api/search` and `POST /api/export`
+take the same four as `splits`, `collections`, `caption_contains` and `quality_flag` in the
+body. All resolve to one `ImageFilter` domain object, and only
+`app/repositories/filters.py` turns it into SQL.
 
-Three properties are worth stating because each fails silently rather than loudly:
+These properties are worth stating because each fails silently rather than loudly:
 
 - **Search pre-filters.** `where(expr, prefilter=True)` narrows the candidate set *before*
   the k-NN scan. With a post-filter, `limit=20` inside one split would return the
@@ -61,6 +69,30 @@ Three properties are worth stating because each fails silently rather than loudl
   `id IN (…)`. That is what lets it intersect the other two filters, paginate, and reach
   export without any of those paths knowing it exists. Requested with no analysis loaded,
   it resolves to the *empty* set and compiles to `false` — unsatisfiable, not ignored.
+- **A collection is not a predicate on a row either**, and it is the *second* such
+  dimension. It resolves at the same boundary, but into its own `CollectionSelection`
+  rather than into `ids` — that channel already belongs to the quality flag, and whichever
+  resolver ran second would silently overwrite the first. Keeping them in separate fields
+  is what makes "cross-split duplicates inside my holdout" an intersection rather than a
+  coin toss. An unknown or deleted collection id resolves to nothing, on the same
+  unsatisfiable-not-ignored principle.
+- **The collection predicate must stay parenthesised.** Membership is "the image's split,
+  unless an override says otherwise", which compiles to:
+
+  ```sql
+  ( split IN (split_names) AND id NOT IN (excluded) )  OR  id IN (moved_in)
+  ```
+
+  `AND` binds tighter than `OR`, so without the outer parentheses the `" AND ".join` that
+  attaches the caption clause produces `… OR (id IN (…) AND caption LIKE …)` — the caption
+  filter then applies only to the moved-in branch and everything else comes back
+  unfiltered. Measured against the real corpus: a `train` + `dog` query returns **1 527
+  rows parenthesised and 5 999 without**. It is silent, and it is wrong in the direction
+  that looks like success. `backend/tests/test_filters.py` asserts the parentheses on the
+  emitted string, and fails without them.
+- **With zero overrides the emitted SQL is byte-identical to what it was before
+  collections existed** — `split IN ('train')`, nothing more. That is what makes the
+  feature additive rather than a rewrite, and it has its own test.
 
 ### `GET /api/dataset/{id}`
 
@@ -113,6 +145,75 @@ images, and dropping some because a filter moved underneath would be a surprise.
 
 The response is a `StreamingResponse` generated lazily and paged out of the store 500 rows
 at a time, so a whole-corpus export never materialises 8 000 records at once.
+
+## Collections
+
+The corpus ships partitioned by the dataset's own `split` column. A researcher needs their
+own partition too — a hand-curated holdout, a cluster lassoed off the embedding map — and
+needs to move images *out* of `train`, not merely tag them. The governing rule:
+
+> **`split` is immutable ground truth. `collection` is a user-editable overlay on top of
+> it.**
+
+Every image has exactly one *effective collection*, defaulting to its split. Moving one
+writes an **override row**; the LanceDB table is never touched. This is not fussiness:
+`scripts/analyze.py` computes cross-split duplicate leakage from the real splits and the
+`cross-split-duplicate` filter reports it, so a re-partition that overwrote `split` would
+make that measurement quietly wrong. Both travel together — in `ImageSummary`,
+`ImageDetail`, the CSV/JSONL manifest, and side by side in the inspector wherever they
+differ.
+
+**The three built-ins are derived from the splits actually present in the index**, not
+hardcoded. A `--limit`ed ingestion run holds only `train`, and offering a `test` collection
+that could only ever be empty would be a lie about the data — the same reasoning behind
+`images_by_split` listing only what it found.
+
+**`images_by_split` never moves; `images_by_collection` follows the user.** Reporting both
+from `/api/dataset/stats` is what keeps a re-partition legible instead of silently
+redefining what "test set" means.
+
+**Storage.** `data/collections.db`, stdlib `sqlite3` — no new dependency, and the engine
+enforces the two invariants that would otherwise be hand-rolled: a `UNIQUE … COLLATE
+NOCASE` index on the name, and `FOREIGN KEY … ON DELETE CASCADE` on the overrides, which
+makes "deleting a collection returns its images to their splits" free and correct. The
+built-ins are stored as real rows precisely so the cascade has something to point at.
+`PRAGMA foreign_keys` is set on **every** connection: it is per-connection, defaults off,
+and without it the cascade silently does nothing. Connections are short-lived and
+per-operation, because the service layer runs them on anyio's worker pool.
+
+This makes the API a writer — the one carve-out to "pure reader", scoped in CLAUDE.md §4.2
+to a store the API owns rather than to the index. Unlike the projection and analysis
+repositories, the collection store is **not** a startup snapshot: its contents change while
+the process runs, so every method reads it.
+
+**Orphaned overrides are ignored, not counted.** Re-running ingestion with different ids
+leaves override rows pointing at images that no longer exist. `get_many_by_id` omits them,
+and that omission is the signal — counting them would inflate every collection with images
+that are not there. They are otherwise harmless (an id in an `IN` list matching no row), so
+they are not garbage-collected behind the user's back.
+
+**Cost.** The two id lists in the collection predicate are bounded by the number of images
+*moved*, not by the corpus, so in normal use they are a handful. A user who re-partitions
+everything would produce a predicate of a few hundred kilobytes; that is stated in
+`filters.py` and deliberately not pre-optimised.
+
+## The image archive
+
+`POST /api/export/images` streams the selection as a ZIP of the original JPEGs, sharing all
+four selection modes with `POST /api/export` through a promoted `ExportService.iter_records`.
+
+- **`ZIP_STORED`, not deflate.** JPEGs are already compressed; deflating them burns CPU on
+  this Intel-only box for essentially nothing.
+- **The cap is enforced before the first byte** and returns `413` naming the count and the
+  ceiling. Once a streaming response has started there is no way to turn a problem into a
+  status code, and a silently truncated archive looks exactly like a complete one.
+- **A file that cannot be read mid-stream is skipped, logged, and listed in `skipped.csv`
+  inside the archive.** By then the status line has gone out, so in-band is the only honest
+  option left. `manifest.csv` keeps describing exactly what the archive *contains*.
+- **`manifest.csv` is generated by the same renderer as the standalone export**, so the two
+  cannot disagree about columns.
+- Starlette's `GZipMiddleware` lists `application/zip` in its default exclusions, so no
+  `Content-Encoding` workaround is needed.
 
 ## Decisions
 
@@ -203,21 +304,57 @@ store rather than the double:
 | `quality_flag=cross-split-duplicate&split=test` | 10 images — the flag intersects the split filter |
 | `POST /search` with `image_id` of the duplicated kayak photo | its byte-identical twin first, cosine 1.0 |
 
+The collection overlay and the ZIP archive were verified the same way, against the real
+8 000-image index, after 200 real `train` images were moved into a new collection:
+
+| Check | Result |
+|---|---|
+| Built-ins seeded from the index | `train` 6 000 · `validation` 1 000 · `test` 1 000 |
+| Duplicate name, case-insensitive (`MY HOLDOUT` vs `My holdout`) | `409` |
+| Rename / delete a built-in | `403` |
+| Move 200 images, then repeat it | `{moved: 200}`, then `{moved: 0, unchanged: 200}` — idempotent |
+| **`images_by_split` after the move** | **unchanged** — `train` 6 000 · `validation` 1 000 · `test` 1 000 |
+| `images_by_collection` after the move | `train` 5 800 · holdout 200 · rest unchanged |
+| Filter by the new collection | 200 of 8 000; `train` now reports 5 800 |
+| **Compound predicate as a vector pre-filter** (`prefilter=True`) | parses; 5 hits in 0.07 s, excluded id did not leak |
+| `count_rows(filter=…)` on the compound predicate | accepted |
+| **Parenthesisation** — `train`+holdout, `caption_contains=dog` | **1 528**; caption alone 2 014; unparenthesised would give 5 999 |
+| Search with `collections=[holdout]` | all 3 hits inside the collection — pre-filter confirmed |
+| `GET /projection?collection=…` | `count` 8 000, `match_count` 200 |
+| Unknown collection id in a filter | `total` 0 — unsatisfiable, not ignored |
+| Delete the collection | `204`; all 199 remaining members reverted, `images_by_collection` back to the splits |
+| ZIP of the 200-image collection | 26 MB, 201 entries, valid CRC, `ZIP_STORED`, `manifest.csv` present, 0.39 s |
+| ZIP `Content-Type` / re-compression | `application/zip`, no `Content-Encoding` — GZip middleware skipped it |
+| Whole corpus as a ZIP (8 000 > cap 2 000) | `413` with 120 bytes total — refused before any archive body |
+| CORS preflight for `DELETE` | `GET, POST, PATCH, DELETE, OPTIONS` |
+| `data/collections.db` + `-wal`/`-shm` sidecars | land under the gitignored, Docker-mounted `data/`; `git status` clean |
+
 `ruff check`, `ruff format --check` and `mypy --strict` all pass.
 
-The manual pass is backed by an automated one: `backend/tests/test_api.py`
-(97 cases, ~2 s) drives the same contract through `TestClient`, with only `lancedb.connect`
-and the `SentenceTransformer` constructor stubbed — the lifespan, dependency wiring,
+The manual pass is backed by an automated one: `backend/tests/test_api.py` plus
+`backend/tests/test_filters.py` (137 cases, ~4 s) drive the same contract through
+`TestClient`, with only `lancedb.connect` and the `SentenceTransformer` constructor stubbed — the lifespan, dependency wiring,
 services, repository row mapping and Pydantic serialization all run for real. Fixtures and
 the in-memory LanceDB double live in `backend/tests/conftest.py`.
 
 That double **evaluates** filter predicates instead of recording them, and raises on any
 clause shape it does not recognise. Without that, every filtering test would pass whether
-or not the filter did anything.
+or not the filter did anything. It splits conjunctions at parenthesis depth zero and models
+a parenthesised group as a disjunction of conjunctions of the leaf shapes it already knows —
+which is exactly what a collection selection is, and nothing else emits one. Dropping the
+parentheses from the predicate makes it fail loudly rather than quietly widen the result.
+
+`test_filters.py` exists because two properties of the collection predicate are about the
+*text* rather than the rows it selects — the no-regression guarantee and the
+parenthesisation — and neither is visible from the API boundary until it is already wrong.
 
 **Not yet covered:** the repository is tested only against that hand-written double, so no
 automated check would notice if lancedb's real query-builder semantics drifted from what it
-models (vector dimensionality, filter parsing and scan ordering are all approximated).
+models (vector dimensionality, filter parsing and scan ordering are all approximated) —
+including whether the real engine still accepts the compound collection predicate as a
+vector pre-filter, which is why that check is in the manual table above rather than the
+suite. The archive tests write a handful of small files into the fixture `images/`
+directory, so ZIP behaviour at gigabyte scale is measured by hand, not asserted.
 Path-traversal rejection and CORS preflight remain manually verified — both are handled by
 middleware and static-file mounting that `TestClient` does not exercise the same way. There
 is no suite below the API boundary.

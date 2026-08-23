@@ -15,12 +15,16 @@ from __future__ import annotations
 import csv
 import io
 import json
+import zipfile
+from pathlib import Path
 from typing import Any
 
 import pytest
 from fastapi import status
 from fastapi.testclient import TestClient
 
+from app.core.config import get_settings
+from app.main import create_app
 from tests.conftest import (
     CLIMB_ID,
     DOG_ID,
@@ -48,6 +52,8 @@ def test_stats_reports_totals_and_per_split_breakdown(client: TestClient) -> Non
     assert response.json() == {
         "total_images": 3,
         "images_by_split": {"train": 2, "validation": 1},
+        # With no image moved, the working partition is the ground-truth one.
+        "images_by_collection": {"train": 2, "validation": 1},
         "projection_available": False,
         "analysis_available": False,
         "near_duplicate_images": None,
@@ -885,3 +891,473 @@ def test_export_can_take_a_neighbour_ranking(client: TestClient) -> None:
     rows = _csv_rows(response.text)
     assert DOG_ID not in [row["id"] for row in rows]
     assert all(row["score"] for row in rows)
+
+
+# --------------------------------------------------------------------------- #
+# Collections
+# --------------------------------------------------------------------------- #
+
+
+def _collections(client: TestClient) -> dict[str, dict[str, Any]]:
+    """Read the collection list back, keyed by name.
+
+    Assertions go through the API rather than predicting a ``uuid4`` id, which
+    is also how a real client learns what it just created.
+    """
+    response = client.get("/api/collections")
+    assert response.status_code == status.HTTP_200_OK
+    return {item["name"]: item for item in response.json()}
+
+
+def _create(client: TestClient, name: str) -> str:
+    """Create a collection and return its id."""
+    response = client.post("/api/collections", json={"name": name})
+    assert response.status_code == status.HTTP_201_CREATED, response.text
+    created: str = response.json()["id"]
+    return created
+
+
+def test_collections_start_as_the_splits_present_in_the_index(client: TestClient) -> None:
+    """Built-ins are derived from the data, not hardcoded.
+
+    The fixture corpus holds no ``test`` row, so offering a ``test`` collection
+    that could only ever be empty would be a lie about the data — the same
+    reason ``images_by_split`` lists only the splits it actually found.
+    """
+    body = client.get("/api/collections").json()
+
+    assert [(item["id"], item["kind"], item["size"]) for item in body] == [
+        ("train", "builtin", 2),
+        ("validation", "builtin", 1),
+    ]
+
+
+def test_creating_a_collection_returns_it_empty(client: TestClient) -> None:
+    """A new collection exists immediately and holds nothing."""
+    response = client.post("/api/collections", json={"name": "My holdout"})
+
+    assert response.status_code == status.HTTP_201_CREATED
+    assert response.json()["kind"] == "user"
+    assert response.json()["size"] == 0
+    assert "My holdout" in _collections(client)
+
+
+@pytest.mark.parametrize(
+    ("name", "reason"),
+    [
+        ("My holdout", "exact duplicate"),
+        ("MY HOLDOUT", "case-insensitive duplicate"),
+        ("train", "collides with a built-in"),
+    ],
+)
+def test_a_duplicate_collection_name_is_rejected(
+    client: TestClient, name: str, reason: str
+) -> None:
+    """Names are unique case-insensitively, built-ins included.
+
+    Two collections the filter bar renders identically would make it impossible
+    to tell which one is being filtered by.
+    """
+    _create(client, "My holdout")
+
+    response = client.post("/api/collections", json={"name": name})
+
+    assert response.status_code == status.HTTP_409_CONFLICT, reason
+
+
+def test_renaming_a_collection_keeps_its_id_and_members(client: TestClient) -> None:
+    """A rename is cosmetic; the id the filter uses does not move."""
+    collection_id = _create(client, "First name")
+    client.post(f"/api/collections/{collection_id}/images", json={"ids": [DOG_ID]})
+
+    response = client.patch(f"/api/collections/{collection_id}", json={"name": "Second name"})
+
+    assert response.status_code == status.HTTP_200_OK
+    assert response.json() == {
+        "id": collection_id,
+        "name": "Second name",
+        "kind": "user",
+        "size": 1,
+    }
+
+
+@pytest.mark.parametrize("method", ["patch", "delete"])
+def test_a_builtin_collection_cannot_be_renamed_or_deleted(client: TestClient, method: str) -> None:
+    """Built-ins mirror immutable ground truth, so the overlay may not edit them."""
+    request = getattr(client, method)
+    kwargs: dict[str, Any] = {"json": {"name": "renamed"}} if method == "patch" else {}
+
+    response = request("/api/collections/train", **kwargs)
+
+    assert response.status_code == status.HTTP_403_FORBIDDEN
+
+
+def test_an_unknown_collection_id_is_a_404(client: TestClient) -> None:
+    """Editing something that is not there is a missing resource, not a no-op."""
+    assert client.delete("/api/collections/nope").status_code == status.HTTP_404_NOT_FOUND
+
+
+def test_deleting_a_collection_returns_its_images_to_their_split(client: TestClient) -> None:
+    """Delete is the undo for a move, and it must be complete.
+
+    Members are not deleted — they revert. The store's ON DELETE CASCADE is what
+    provides this, which is why the built-ins are real rows for it to point at.
+    """
+    collection_id = _create(client, "Holdout")
+    client.post(f"/api/collections/{collection_id}/images", json={"ids": [DOG_ID]})
+    assert client.get(f"/api/dataset/{DOG_ID}").json()["image"]["collection"] == collection_id
+
+    assert (
+        client.delete(f"/api/collections/{collection_id}").status_code == status.HTTP_204_NO_CONTENT
+    )
+
+    assert client.get(f"/api/dataset/{DOG_ID}").json()["image"]["collection"] == "train"
+    assert _collections(client)["train"]["size"] == 2
+
+
+def test_moving_reports_unknown_ids_instead_of_storing_them(client: TestClient) -> None:
+    """An id that is not in the index is reported, not silently recorded.
+
+    A stored override for a non-existent image would be invisible in the UI and
+    would lengthen every filter predicate for nothing.
+    """
+    collection_id = _create(client, "Holdout")
+
+    response = client.post(
+        f"/api/collections/{collection_id}/images", json={"ids": [DOG_ID, MISSING_ID]}
+    )
+
+    assert response.json() == {"moved": 1, "unchanged": 0, "unknown": [MISSING_ID]}
+    assert _collections(client)["Holdout"]["size"] == 1
+
+
+def test_moving_an_image_to_its_own_split_clears_the_override(client: TestClient) -> None:
+    """Moving back to where it started leaves no trace.
+
+    Storing the redundant row would mean the same thing, but it would also put
+    the id into the exclusion list of every unrelated collection query.
+    """
+    collection_id = _create(client, "Holdout")
+    client.post(f"/api/collections/{collection_id}/images", json={"ids": [DOG_ID]})
+
+    response = client.post("/api/collections/train/images", json={"ids": [DOG_ID]})
+
+    assert response.json()["moved"] == 1
+    assert client.get(f"/api/dataset/{DOG_ID}").json()["image"]["collection"] == "train"
+    assert _collections(client)["Holdout"]["size"] == 0
+
+
+def test_moving_is_idempotent(client: TestClient) -> None:
+    """Repeating a move changes nothing and says so."""
+    collection_id = _create(client, "Holdout")
+    client.post(f"/api/collections/{collection_id}/images", json={"ids": [DOG_ID]})
+
+    response = client.post(f"/api/collections/{collection_id}/images", json={"ids": [DOG_ID]})
+
+    assert response.json() == {"moved": 0, "unchanged": 1, "unknown": []}
+
+
+def test_resetting_an_image_returns_it_to_its_split(client: TestClient) -> None:
+    """The per-image undo, without deleting the collection."""
+    collection_id = _create(client, "Holdout")
+    client.post(f"/api/collections/{collection_id}/images", json={"ids": [DOG_ID]})
+
+    response = client.delete(f"/api/collections/{collection_id}/images/{DOG_ID}")
+
+    assert response.status_code == status.HTTP_204_NO_CONTENT
+    assert client.get(f"/api/dataset/{DOG_ID}").json()["image"]["collection"] == "train"
+
+
+def test_a_move_leaves_the_ground_truth_splits_untouched(client: TestClient) -> None:
+    """The whole point of the overlay, asserted directly.
+
+    ``images_by_split`` must not move, because ``scripts/analyze.py`` derives
+    cross-split duplicate leakage from those splits. ``images_by_collection``
+    is what follows the user's re-partition.
+    """
+    collection_id = _create(client, "Holdout")
+    before = client.get("/api/dataset/stats").json()
+
+    client.post(f"/api/collections/{collection_id}/images", json={"ids": [DOG_ID]})
+    after = client.get("/api/dataset/stats").json()
+
+    assert after["images_by_split"] == before["images_by_split"] == {"train": 2, "validation": 1}
+    assert after["images_by_collection"] == {"train": 1, "validation": 1, collection_id: 1}
+    assert client.get(f"/api/dataset/{DOG_ID}").json()["image"]["split"] == "train"
+
+
+def test_filtering_the_gallery_by_collection(client: TestClient) -> None:
+    """A collection is an ordinary filter dimension from the client's side."""
+    collection_id = _create(client, "Holdout")
+    client.post(f"/api/collections/{collection_id}/images", json={"ids": [DOG_ID]})
+
+    response = client.get("/api/dataset", params={"collection": collection_id})
+
+    assert [item["id"] for item in response.json()["items"]] == [DOG_ID]
+    assert response.json()["total"] == 1
+    assert response.json()["corpus_total"] == 3
+
+
+def test_filtering_by_a_builtin_excludes_images_moved_out_of_it(client: TestClient) -> None:
+    """The exclusion half of the predicate: train loses what left it."""
+    collection_id = _create(client, "Holdout")
+    client.post(f"/api/collections/{collection_id}/images", json={"ids": [DOG_ID]})
+
+    response = client.get("/api/dataset", params={"collection": "train"})
+
+    assert [item["id"] for item in response.json()["items"]] == [SLIDE_ID]
+
+
+def test_filtering_by_a_builtin_includes_images_moved_into_it(client: TestClient) -> None:
+    """The union half: an image from another split is re-added by id."""
+    client.post("/api/collections/train/images", json={"ids": [CLIMB_ID]})
+
+    response = client.get("/api/dataset", params={"collection": "train"})
+
+    assert [item["id"] for item in response.json()["items"]] == [DOG_ID, SLIDE_ID, CLIMB_ID]
+    assert client.get(f"/api/dataset/{CLIMB_ID}").json()["image"]["split"] == "validation"
+
+
+def test_a_collection_filter_does_not_swallow_the_caption_filter(client: TestClient) -> None:
+    """Operator precedence, end to end.
+
+    ``AND`` binds tighter than ``OR``, so without parentheses around the
+    collection group the caption clause would apply only to the moved-in branch
+    and every other selected image would come back unfiltered. Against the real
+    corpus that turned 1 527 rows into 5 999.
+    """
+    collection_id = _create(client, "Holdout")
+    client.post(f"/api/collections/{collection_id}/images", json={"ids": [CLIMB_ID]})
+
+    response = client.get(
+        "/api/dataset", params={"collection": ["train", collection_id], "caption_contains": "slide"}
+    )
+
+    assert [item["id"] for item in response.json()["items"]] == [SLIDE_ID]
+
+
+def test_a_collection_filter_intersects_a_quality_flag(client_with_analysis: TestClient) -> None:
+    """Two non-row dimensions at once must narrow, not overwrite each other.
+
+    The quality flag compiles into ``ids`` and the collection into its own
+    selection, so they meet through the ordinary AND between clauses. If either
+    resolver wrote to the other's channel, whichever ran second would win.
+    """
+    collection_id = _create(client_with_analysis, "Holdout")
+    client_with_analysis.post(
+        f"/api/collections/{collection_id}/images", json={"ids": [DOG_ID, CLIMB_ID]}
+    )
+
+    response = client_with_analysis.get(
+        "/api/dataset",
+        params={"collection": collection_id, "quality_flag": "weak-captions"},
+    )
+
+    # weak-captions is [CLIMB_ID]; the collection is {DOG_ID, CLIMB_ID}.
+    assert [item["id"] for item in response.json()["items"]] == [CLIMB_ID]
+
+
+def test_an_unknown_collection_matches_nothing_rather_than_everything(
+    client: TestClient,
+) -> None:
+    """An unsatisfiable filter is honest; a silently ignored one is not.
+
+    Same contract as a quality flag requested with no analysis loaded.
+    """
+    response = client.get("/api/dataset", params={"collection": "deleted-yesterday"})
+
+    assert response.json()["items"] == []
+    assert response.json()["total"] == 0
+
+
+def test_search_pre_filters_by_collection(client: TestClient) -> None:
+    """A collection narrows the candidate set before ranking, not after.
+
+    Same property the split filter has: with a post-filter, ``limit=1`` would
+    take the global best hit, discard it for being outside the collection, and
+    return nothing.
+    """
+    collection_id = _create(client, "Holdout")
+    client.post(f"/api/collections/{collection_id}/images", json={"ids": [CLIMB_ID]})
+
+    response = client.post(
+        "/api/search", json={"query": DOG_QUERY, "limit": 1, "collections": [collection_id]}
+    )
+
+    body = response.json()
+    assert body["count"] == 1
+    assert body["results"][0]["image"]["id"] == CLIMB_ID
+
+
+def test_the_projection_marks_only_collection_members_as_matching(
+    client_with_projection: TestClient,
+) -> None:
+    """The map narrows by collection while still drawing the whole corpus."""
+    collection_id = _create(client_with_projection, "Holdout")
+    client_with_projection.post(f"/api/collections/{collection_id}/images", json={"ids": [DOG_ID]})
+
+    body = client_with_projection.get(
+        "/api/projection", params={"collection": collection_id}
+    ).json()
+
+    assert body["count"] == 3
+    assert body["match_count"] == 1
+    assert [point["id"] for point in body["points"] if point["matches"]] == [DOG_ID]
+
+
+def test_export_can_be_filtered_by_collection(client: TestClient) -> None:
+    """The manifest honours the same dimension as the grid."""
+    collection_id = _create(client, "Holdout")
+    client.post(f"/api/collections/{collection_id}/images", json={"ids": [DOG_ID]})
+
+    response = client.post("/api/export", json={"collections": [collection_id]})
+
+    assert [row["id"] for row in _csv_rows(response.text)] == [DOG_ID]
+
+
+def test_the_manifest_carries_the_collection_beside_the_split(client: TestClient) -> None:
+    """Both partitions travel in the export, and they differ for a moved image.
+
+    A researcher needs the working assignment *and* the ground truth in one
+    file: the leakage figures in ``analysis.json`` are computed from the latter.
+    """
+    collection_id = _create(client, "Holdout")
+    client.post(f"/api/collections/{collection_id}/images", json={"ids": [DOG_ID]})
+
+    row = _csv_rows(client.post("/api/export", json={"ids": [DOG_ID]}).text)[0]
+
+    assert (row["split"], row["collection"]) == ("train", collection_id)
+
+
+def test_the_jsonl_manifest_carries_the_collection(client: TestClient) -> None:
+    """The lossless format carries it too, or the two formats would disagree."""
+    row = _jsonl_rows(client.post("/api/export", json={"ids": [DOG_ID], "format": "jsonl"}).text)[0]
+
+    assert (row["split"], row["collection"]) == ("train", "train")
+
+
+def test_an_override_for_a_missing_image_does_not_inflate_a_collection(
+    client: TestClient,
+) -> None:
+    """Orphaned overrides are ignored in the counts, not counted.
+
+    Re-running ingestion with different ids leaves override rows pointing at
+    images that no longer exist. Counting them would inflate every collection
+    with images that are not there.
+    """
+    collection_id = _create(client, "Holdout")
+
+    client.post(f"/api/collections/{collection_id}/images", json={"ids": [MISSING_ID]})
+
+    assert _collections(client)["Holdout"]["size"] == 0
+    assert client.get("/api/dataset/stats").json()["images_by_collection"] == {
+        "train": 2,
+        "validation": 1,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# POST /api/export/images — the ZIP archive
+# --------------------------------------------------------------------------- #
+
+
+def _archive(body: bytes) -> zipfile.ZipFile:
+    """Open a downloaded archive for inspection."""
+    return zipfile.ZipFile(io.BytesIO(body))
+
+
+def test_the_archive_holds_the_selected_jpegs_and_a_manifest(
+    client: TestClient, written_images: dict[str, bytes]
+) -> None:
+    """The pixels and the captions travel together.
+
+    A directory of JPEGs on its own loses everything the dataset is for, which
+    is why the manifest is inside the archive rather than a second download.
+    """
+    response = client.post("/api/export/images", json={"ids": [DOG_ID]})
+
+    assert response.status_code == status.HTTP_200_OK
+    assert response.headers["content-type"] == "application/zip"
+    with _archive(response.content) as archive:
+        assert sorted(archive.namelist()) == [f"{DOG_ID}.jpg", "manifest.csv"]
+        assert archive.read(f"{DOG_ID}.jpg") == written_images[f"{DOG_ID}.jpg"]
+        assert [row["id"] for row in _csv_rows(archive.read("manifest.csv").decode())] == [DOG_ID]
+
+
+def test_the_archive_is_stored_not_deflated(
+    client: TestClient, written_images: dict[str, bytes]
+) -> None:
+    """JPEGs are already compressed; deflating them burns CPU for nothing."""
+    response = client.post("/api/export/images", json={"ids": [DOG_ID]})
+
+    with _archive(response.content) as archive:
+        assert archive.getinfo(f"{DOG_ID}.jpg").compress_type == zipfile.ZIP_STORED
+
+
+def test_the_archive_honours_a_collection_filter(
+    client: TestClient, written_images: dict[str, bytes]
+) -> None:
+    """The download button's whole purpose: the selected collections, as files."""
+    collection_id = _create(client, "Holdout")
+    client.post(f"/api/collections/{collection_id}/images", json={"ids": [CLIMB_ID]})
+
+    response = client.post("/api/export/images", json={"collections": [collection_id]})
+
+    with _archive(response.content) as archive:
+        assert sorted(archive.namelist()) == [f"{CLIMB_ID}.jpg", "manifest.csv"]
+
+
+def test_the_archive_deduplicates_repeated_ids(
+    client: TestClient, written_images: dict[str, bytes]
+) -> None:
+    """An explicit selection can repeat an id; zipfile would emit two entries."""
+    response = client.post("/api/export/images", json={"ids": [DOG_ID, DOG_ID]})
+
+    with _archive(response.content) as archive:
+        assert archive.namelist().count(f"{DOG_ID}.jpg") == 1
+
+
+def test_a_missing_image_file_is_skipped_and_recorded(client: TestClient, data_dir: Path) -> None:
+    """A file that vanished cannot fail the response, so it is reported in-band.
+
+    By the time the read fails the status line has already gone out. Listing it
+    inside the archive is the only honest option left — and the manifest keeps
+    describing exactly what the archive contains.
+    """
+    (data_dir / "images" / f"{DOG_ID}.jpg").write_bytes(b"present")
+
+    response = client.post("/api/export/images", json={"ids": [DOG_ID, SLIDE_ID]})
+
+    assert response.status_code == status.HTTP_200_OK
+    with _archive(response.content) as archive:
+        assert sorted(archive.namelist()) == [f"{DOG_ID}.jpg", "manifest.csv", "skipped.csv"]
+        assert SLIDE_ID in archive.read("skipped.csv").decode()
+        assert [row["id"] for row in _csv_rows(archive.read("manifest.csv").decode())] == [DOG_ID]
+
+
+def test_an_oversized_archive_is_refused_before_any_body(
+    client: TestClient, written_images: dict[str, bytes], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The cap is a status code, not a truncation.
+
+    Once a streaming response has started there is no way to turn a problem into
+    a 413, and a silently short archive is the worst outcome available — it
+    looks exactly like a complete one.
+    """
+    monkeypatch.setenv("FLICKR8K_MAX_ARCHIVE_IMAGES", "1")
+    get_settings.cache_clear()
+    try:
+        with TestClient(create_app()) as capped:
+            response = capped.post("/api/export/images", json={})
+    finally:
+        get_settings.cache_clear()
+
+    assert response.status_code == status.HTTP_413_CONTENT_TOO_LARGE
+    assert "3" in response.json()["detail"]
+
+
+def test_the_archive_declares_its_failure_mode_in_the_schema(client: TestClient) -> None:
+    """413 is in the OpenAPI document, or the client has no contract for it."""
+    schema = client.get("/openapi.json").json()
+
+    assert "413" in schema["paths"]["/api/export/images"]["post"]["responses"]
