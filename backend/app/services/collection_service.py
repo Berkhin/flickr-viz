@@ -17,7 +17,8 @@ from functools import partial
 
 import anyio.to_thread
 
-from app.models.domain import Collection, CollectionOverlay
+from app.exceptions import CollectionMoveTooLargeError, CollectionNotFoundError
+from app.models.domain import Collection, CollectionOverlay, ImageFilter
 from app.repositories.collection_repository import CollectionRepository
 from app.repositories.image_repository import ImageRepository
 
@@ -25,16 +26,25 @@ from app.repositories.image_repository import ImageRepository
 class CollectionService:
     """Create, rename, delete and populate the researcher's collections."""
 
-    def __init__(self, repository: ImageRepository, collections: CollectionRepository) -> None:
+    def __init__(
+        self,
+        repository: ImageRepository,
+        collections: CollectionRepository,
+        max_move_images: int,
+    ) -> None:
         """Bind the service to both stores.
 
         Args:
             repository: The corpus index, consulted for ground-truth splits and
                 to validate that a moved id actually exists.
             collections: The overlay store.
+            max_move_images: Ceiling on how many images one move may re-assign.
+                Applied to both channels rather than to the request body,
+                because the cost is the override rows a move leaves behind.
         """
         self._repository = repository
         self._collections = collections
+        self._max_move_images = max_move_images
 
     async def overlay(self) -> CollectionOverlay:
         """Read the current override state.
@@ -115,6 +125,48 @@ class CollectionService:
         """
         await anyio.to_thread.run_sync(self._collections.delete, collection_id)
 
+    async def move_matching(
+        self, collection_id: str, image_filter: ImageFilter
+    ) -> tuple[int, int, list[str]]:
+        """Move every image a filter selects into a collection.
+
+        The sets worth quarantining — the weak captions, the near-duplicates,
+        the images whose captions mention a thing — are defined by a predicate
+        and scattered across the corpus, so naming them as ids means either 200
+        clicks or a rectangle that picks up the wrong images. This resolves the
+        predicate to ids and hands them to :meth:`move_images` unchanged, so the
+        ``{moved, unchanged, unknown}`` contract and the
+        move-to-own-split-clears-the-override rule keep working exactly as they
+        do for an explicit selection.
+
+        ``unknown`` is therefore always empty here: every id came out of the
+        index a moment ago. It is still reported, because the two channels
+        answer with one shape.
+
+        Counting before listing costs a second scan of a local 8 000-row table —
+        milliseconds — and buys an error message that can name the real number
+        instead of "more than the limit".
+
+        Args:
+            collection_id: Destination collection.
+            image_filter: Narrowing, already resolved at the route boundary.
+
+        Returns:
+            The same ``(moved, unchanged, unknown)`` triple as :meth:`move_images`.
+
+        Raises:
+            CollectionMoveTooLargeError: If the filter selects more images than
+                the configured ceiling.
+            CollectionNotFoundError: If the destination does not exist.
+        """
+        count = await anyio.to_thread.run_sync(partial(self._repository.count, image_filter))
+        if count > self._max_move_images:
+            raise CollectionMoveTooLargeError(count, self._max_move_images)
+        image_ids = await anyio.to_thread.run_sync(
+            partial(self._repository.list_ids, image_filter, limit=count)
+        )
+        return await self.move_images(collection_id, image_ids)
+
     async def move_images(
         self, collection_id: str, image_ids: Sequence[str]
     ) -> tuple[int, int, list[str]]:
@@ -140,8 +192,23 @@ class CollectionService:
             the index. Re-running the same move therefore reports everything as
             ``unchanged``, which is what makes the operation observably
             idempotent rather than merely harmless.
+
+        Raises:
+            CollectionMoveTooLargeError: If more images are named than the
+                configured ceiling. Enforced here rather than only by the
+                request schema, so the bound holds for every caller.
+            CollectionNotFoundError: If the destination does not exist. Checked
+                up front rather than left to the store, because a move whose
+                every image resolves to a *reset* never reaches the store's own
+                foreign key — so a typo'd destination would answer 200.
         """
         requested = list(dict.fromkeys(image_ids))
+        if len(requested) > self._max_move_images:
+            raise CollectionMoveTooLargeError(len(requested), self._max_move_images)
+        known_collections = await anyio.to_thread.run_sync(self._collections.kinds)
+        if collection_id not in known_collections:
+            raise CollectionNotFoundError(collection_id)
+
         known = await anyio.to_thread.run_sync(self._repository.get_many_by_id, requested)
         unknown = [image_id for image_id in requested if image_id not in known]
         assignments = (await self.overlay()).assignments

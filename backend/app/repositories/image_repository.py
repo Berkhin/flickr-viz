@@ -160,6 +160,36 @@ class ImageRepository:
         splits = cast(list[str], projection.column("split").to_pylist())
         return dict(Counter(splits).most_common())
 
+    def list_ids(self, image_filter: ImageFilter | None, *, limit: int) -> list[str]:
+        """Return the ids of the images a filter selects.
+
+        Projects the ``id`` column alone, on the same reasoning as
+        :meth:`count_by_split`: pulling whole rows would drag a 512-d vector
+        along per image to collect a string. This is what turns a filter into
+        something the collection overlay can act on, since an override is keyed
+        by id and the overlay store knows nothing about the index.
+
+        Args:
+            image_filter: Narrowing to apply, or ``None`` for the whole corpus.
+            limit: Maximum ids to return. Required rather than defaulted: every
+                caller has a ceiling in mind, and an accidental whole-corpus
+                read here becomes an 8 000-entry ``IN`` list downstream.
+
+        Returns:
+            Matching ids in table scan order, empty when ``limit`` is not
+            positive — the honest answer for "give me none of them", and one
+            LanceDB's builder would otherwise have to be asked to express.
+        """
+        if limit < 1:
+            return []
+        table = self._require_table()
+        query = table.search().select(["id"])
+        expression = build_filter_expression(image_filter)
+        if expression is not None:
+            query = query.where(expression)
+        projection = query.limit(limit).to_arrow()
+        return cast(list[str], projection.column("id").to_pylist())
+
     def list_summaries(
         self,
         *,

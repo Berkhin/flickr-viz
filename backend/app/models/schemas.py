@@ -108,9 +108,16 @@ CollectionName = Annotated[
     StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_COLLECTION_NAME_LENGTH),
 ]
 
-#: Ceiling on one move request. Matches ``MAX_EXPORT_IDS`` because both are fed
-#: by the same gesture — a box drawn on the projection map.
-MAX_COLLECTION_MOVE_IDS: Final = 5000
+#: Ceiling on the id array of one move request. Raised from the 5 000 that
+#: matched ``MAX_EXPORT_IDS`` once a move could also be driven by a *filter*,
+#: which addresses sets — ``weak-captions``, ``cross-split-duplicate`` — that are
+#: scattered across the whole corpus and can legitimately be all of it.
+#:
+#: This bounds the *body*; the ceiling that actually matters is
+#: ``Settings.max_collection_move_images``, applied to both channels in the
+#: service, because the cost is the override rows the move leaves behind rather
+#: than the bytes it arrived in. See :class:`~app.exceptions.CollectionMoveTooLargeError`.
+MAX_COLLECTION_MOVE_IMAGES: Final = 8000
 
 #: Ceiling on a ZIP download. Roughly 8 000 Flickr8k JPEGs at a few hundred KB
 #: each is about a gigabyte; this keeps a mis-click from starting that. The
@@ -390,7 +397,48 @@ class ProjectionResponse(_ApiModel):
         )
 
 
-class SearchRequest(_ApiModel):
+class _CorpusFilterFields(_ApiModel):
+    """The four narrowing dimensions every endpoint that filters accepts.
+
+    Declared once and inherited rather than restated per request model. The
+    three consumers — search, export and a filter-driven collection move — must
+    take *the same* four dimensions or the "quarantine what I am looking at"
+    guarantee stops holding, and three identical copies is exactly the shape
+    that drifts. Field descriptions are phrased neutrally ("Restrict to…")
+    because the same words now serve ranking, exporting and moving.
+    """
+
+    splits: list[SplitName] = Field(
+        default_factory=list,
+        description="Restrict to these splits. Empty means every split.",
+    )
+    caption_contains: CaptionNeedle | None = Field(
+        default=None,
+        description="Restrict to images with this substring in a caption.",
+    )
+    quality_flag: QualityFlag | None = Field(
+        default=None, description="Restrict to a data-quality finding."
+    )
+    collections: list[CollectionId] = Field(
+        default_factory=list,
+        description="Restrict to these collections. Empty means every collection.",
+    )
+
+    def to_filter(self) -> ImageFilter:
+        """Project the narrowing fields onto the domain filter type.
+
+        Keeps every route free of translation: it hands the service a domain
+        object, never a bag of request fields.
+        """
+        return ImageFilter(
+            splits=tuple(self.splits),
+            caption_contains=self.caption_contains,
+            quality_flag=self.quality_flag,
+            collections=tuple(self.collections),
+        )
+
+
+class SearchRequest(_CorpusFilterFields):
     """A natural-language query against the CLIP index."""
 
     #: Merged onto the base's ``frozen=True``. Unknown fields are rejected so a
@@ -415,21 +463,6 @@ class SearchRequest(_ApiModel):
         le=MAX_SEARCH_LIMIT,
         description="Maximum number of ranked results to return.",
     )
-    splits: list[SplitName] = Field(
-        default_factory=list,
-        description="Restrict ranking to these splits. Empty means every split.",
-    )
-    caption_contains: CaptionNeedle | None = Field(
-        default=None,
-        description="Restrict ranking to images with this substring in a caption.",
-    )
-    quality_flag: QualityFlag | None = Field(
-        default=None, description="Restrict ranking to a data-quality finding."
-    )
-    collections: list[CollectionId] = Field(
-        default_factory=list,
-        description="Restrict ranking to these collections. Empty means every collection.",
-    )
 
     @model_validator(mode="after")
     def _exactly_one_target(self) -> SearchRequest:
@@ -446,19 +479,6 @@ class SearchRequest(_ApiModel):
         if (self.query is None) == (self.image_id is None):
             raise ValueError("Provide exactly one of 'query' or 'image_id'")
         return self
-
-    def to_filter(self) -> ImageFilter:
-        """Project the narrowing fields onto the domain filter type.
-
-        Keeps the route free of translation: it hands the service a domain
-        object, never a bag of request fields.
-        """
-        return ImageFilter(
-            splits=tuple(self.splits),
-            caption_contains=self.caption_contains,
-            quality_flag=self.quality_flag,
-            collections=tuple(self.collections),
-        )
 
 
 class SearchResultResponse(_ApiModel):
@@ -512,7 +532,7 @@ class SearchResponse(_ApiModel):
         )
 
 
-class _SelectionRequest(_ApiModel):
+class _SelectionRequest(_CorpusFilterFields):
     """The corpus selection shared by the manifest and archive endpoints.
 
     Three mutually exclusive sources, in precedence order:
@@ -551,21 +571,6 @@ class _SelectionRequest(_ApiModel):
         le=MAX_EXPORT_ROWS,
         description="Row ceiling for a ranked export. Ignored by the other two modes.",
     )
-    splits: list[SplitName] = Field(
-        default_factory=list,
-        description="Restrict to these splits. Empty means every split.",
-    )
-    caption_contains: CaptionNeedle | None = Field(
-        default=None,
-        description="Restrict to images with this substring in a caption.",
-    )
-    quality_flag: QualityFlag | None = Field(
-        default=None, description="Restrict to a data-quality finding."
-    )
-    collections: list[CollectionId] = Field(
-        default_factory=list,
-        description="Restrict to these collections. Empty means every collection.",
-    )
     image_id: ImageId | None = Field(
         default=None,
         description="Export the neighbours of this image, ranked. Mutually exclusive with query.",
@@ -581,15 +586,6 @@ class _SelectionRequest(_ApiModel):
         if self.query is not None and self.image_id is not None:
             raise ValueError("Provide at most one of 'query' or 'image_id'")
         return self
-
-    def to_filter(self) -> ImageFilter:
-        """Project the narrowing fields onto the domain filter type."""
-        return ImageFilter(
-            splits=tuple(self.splits),
-            caption_contains=self.caption_contains,
-            quality_flag=self.quality_flag,
-            collections=tuple(self.collections),
-        )
 
 
 class ExportRequest(_SelectionRequest):
@@ -658,15 +654,58 @@ class CollectionRenameRequest(_ApiModel):
     name: CollectionName = Field(description="Replacement display name.")
 
 
-class CollectionMoveRequest(_ApiModel):
-    """Images to move into a collection."""
+class CollectionMoveFilter(_CorpusFilterFields):
+    """The corpus narrowing a filter-driven move addresses.
+
+    The same four dimensions every listing endpoint takes, inherited rather than
+    restated — which is the whole point: the set a researcher is *looking at*
+    must be exactly the set they can move, and that only holds if both are
+    described by the same fields.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
-    ids: Annotated[list[ImageId], Field(max_length=MAX_COLLECTION_MOVE_IDS)] = Field(
+
+class CollectionMoveRequest(_ApiModel):
+    """Images to move into a collection, named either explicitly or by filter.
+
+    **Exactly one** of ``ids`` and ``filter`` is required, enforced the same way
+    :class:`SearchRequest` requires exactly one of ``query`` and ``image_id``:
+    a request carrying both is ambiguous and one carrying neither has nothing to
+    move, so both are a 422 rather than a case the service has to answer.
+
+    The filter channel exists because the sets a data engineer actually moves —
+    ``weak-captions``, ``near-duplicate``, ``cross-split-duplicate``, a caption
+    match — are defined by a predicate and scattered across the whole embedding
+    cloud, so no rectangle on the map can approximate them.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    ids: Annotated[list[ImageId], Field(max_length=MAX_COLLECTION_MOVE_IMAGES)] = Field(
         default_factory=list,
         description="Images to move. Ids not in the index are reported back, not stored.",
     )
+    filter: CollectionMoveFilter | None = Field(
+        default=None,
+        description="Move every image matching this filter instead of naming them. "
+        "Resolved server-side, so the set moved is the set the same filter lists.",
+    )
+
+    @model_validator(mode="after")
+    def _exactly_one_source(self) -> CollectionMoveRequest:
+        """Require exactly one of ``ids`` and ``filter``.
+
+        An **empty** ``ids`` array counts as absent. It has to: it is the
+        default, so treating it as "an explicit selection of nothing" would make
+        a bare ``{"filter": …}`` a request with two sources.
+
+        Raises:
+            ValueError: If both or neither source is present.
+        """
+        if bool(self.ids) == (self.filter is not None):
+            raise ValueError("Provide exactly one of 'ids' or 'filter'")
+        return self
 
 
 class CollectionMoveResponse(_ApiModel):

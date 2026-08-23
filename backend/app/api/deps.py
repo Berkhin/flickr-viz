@@ -229,7 +229,11 @@ FilterResolverDep = Annotated[Callable[[ImageFilter], ImageFilter], Depends(get_
 
 def get_collection_service(resources: ResourcesDep) -> CollectionService:
     """Build the collection service for this request."""
-    return CollectionService(resources.image_repository, resources.collection_repository)
+    return CollectionService(
+        resources.image_repository,
+        resources.collection_repository,
+        max_move_images=resources.settings.max_collection_move_images,
+    )
 
 
 def get_dataset_service(resources: ResourcesDep) -> DatasetService:

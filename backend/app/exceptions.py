@@ -100,6 +100,34 @@ class DuplicateCollectionNameError(Flickr8kError):
         self.name = name
 
 
+class CollectionMoveTooLargeError(Flickr8kError):
+    """A single move would re-assign more images than the configured ceiling.
+
+    The ceiling is not about the request body — a filter-driven move sends four
+    short fields and can still address the whole corpus. It is about what the
+    move *leaves behind*: every override becomes a literal in the id lists that
+    :mod:`app.repositories.filters` embeds in every subsequent filtered query.
+    At Flickr8k's ~22-character ids that is roughly 26 bytes per override, so a
+    fully re-partitioned 8 000-image corpus costs about 200 KB of predicate text
+    on each filtered scan. Refusing above a stated bound keeps that cost
+    knowable instead of discovering it as a slow gallery.
+    """
+
+    def __init__(self, count: int, maximum: int) -> None:
+        """Record both numbers so the message can name them.
+
+        Args:
+            count: Images the move would re-assign.
+            maximum: Configured ceiling.
+        """
+        super().__init__(
+            f"The move addresses {count} images, above the limit of {maximum}. "
+            "Narrow the filter, or move them in batches."
+        )
+        self.count = count
+        self.maximum = maximum
+
+
 class BuiltinCollectionError(Flickr8kError):
     """A built-in collection was asked to do something only user ones can.
 

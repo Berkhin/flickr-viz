@@ -1086,6 +1086,186 @@ def test_a_move_leaves_the_ground_truth_splits_untouched(client: TestClient) -> 
     assert client.get(f"/api/dataset/{DOG_ID}").json()["image"]["split"] == "train"
 
 
+# --------------------------------------------------------------------------- #
+# POST /api/collections/{id}/images — the filter channel
+# --------------------------------------------------------------------------- #
+
+
+def test_a_filter_driven_move_matches_the_same_move_by_id(client: TestClient) -> None:
+    """The two channels are one operation reached two ways.
+
+    A filter naming ``train`` and an explicit list of the train ids must produce
+    the same partition; if they could diverge, "move what I am looking at" would
+    be a different promise from "move these".
+    """
+    by_id = _create(client, "By id")
+    by_filter = _create(client, "By filter")
+
+    explicit = client.post(
+        f"/api/collections/{by_id}/images", json={"ids": [DOG_ID, SLIDE_ID]}
+    ).json()
+    # Put them back, so the filter move starts from the state the id move did.
+    for image_id in (DOG_ID, SLIDE_ID):
+        client.delete(f"/api/collections/{by_id}/images/{image_id}")
+
+    matched = client.post(
+        f"/api/collections/{by_filter}/images", json={"filter": {"splits": ["train"]}}
+    ).json()
+
+    assert matched == explicit == {"moved": 2, "unchanged": 0, "unknown": []}
+    assert _collections(client)["By filter"]["size"] == 2
+
+
+def test_a_filter_move_resolves_a_quality_flag(client_with_analysis: TestClient) -> None:
+    """The dimension that motivated the channel, driven end to end.
+
+    A quality flag is not a property of a stored row — it is resolved to an id
+    set at the route boundary — so this is the case that proves the move goes
+    through the same ``FilterResolverDep`` as the gallery rather than a second,
+    thinner resolution of its own.
+    """
+    collection_id = _create(client_with_analysis, "Quarantine")
+
+    response = client_with_analysis.post(
+        f"/api/collections/{collection_id}/images",
+        json={"filter": {"quality_flag": "cross-split-duplicate"}},
+    )
+
+    assert response.json()["moved"] == 2
+    listed = client_with_analysis.get("/api/dataset", params={"collection": collection_id}).json()
+    assert sorted(item["id"] for item in listed["items"]) == sorted([DOG_ID, CLIMB_ID])
+
+
+def test_a_filter_move_leaves_the_ground_truth_splits_untouched(client: TestClient) -> None:
+    """The invariant that matters most, on the channel that can move everything.
+
+    A filter-driven move can address the whole corpus in one request, which is
+    exactly when overwriting ``split`` would be tempting and exactly when doing
+    so would invalidate every leakage figure derived from it.
+    """
+    collection_id = _create(client, "Holdout")
+    before = client.get("/api/dataset/stats").json()
+
+    client.post(f"/api/collections/{collection_id}/images", json={"filter": {}})
+    after = client.get("/api/dataset/stats").json()
+
+    assert after["images_by_split"] == before["images_by_split"] == {"train": 2, "validation": 1}
+    # The emptied built-ins stay listed at zero rather than disappearing: they
+    # are still collections, and a filter bar that dropped a chip the moment its
+    # last image left would strand the user with no way to move anything back.
+    assert after["images_by_collection"] == {"train": 0, "validation": 0, collection_id: 3}
+    assert client.get(f"/api/dataset/{DOG_ID}").json()["image"]["split"] == "train"
+
+
+def test_a_filter_matching_nothing_moves_nothing(client: TestClient) -> None:
+    """An unsatisfiable filter is a no-op, not an error and not everything."""
+    collection_id = _create(client, "Holdout")
+
+    response = client.post(
+        f"/api/collections/{collection_id}/images",
+        json={"filter": {"caption_contains": "no caption says this"}},
+    )
+
+    assert response.json() == {"moved": 0, "unchanged": 0, "unknown": []}
+    assert _collections(client)["Holdout"]["size"] == 0
+
+
+def test_repeating_a_filter_move_reports_everything_unchanged(client: TestClient) -> None:
+    """Observable idempotence survives the second channel.
+
+    The filter still selects the same rows the second time — collection
+    membership is not what ``splits`` matches on — so every image is found
+    already in place rather than moved again.
+    """
+    collection_id = _create(client, "Holdout")
+    client.post(f"/api/collections/{collection_id}/images", json={"filter": {"splits": ["train"]}})
+
+    response = client.post(
+        f"/api/collections/{collection_id}/images", json={"filter": {"splits": ["train"]}}
+    )
+
+    assert response.json() == {"moved": 0, "unchanged": 2, "unknown": []}
+
+
+def test_a_filter_move_never_reports_unknown_ids(client: TestClient) -> None:
+    """Every id came out of the index a moment ago, so none can be unknown.
+
+    Reported anyway, empty, because both channels answer with one shape.
+    """
+    collection_id = _create(client, "Holdout")
+
+    response = client.post(
+        f"/api/collections/{collection_id}/images", json={"filter": {"splits": ["train"]}}
+    )
+
+    assert response.json()["unknown"] == []
+
+
+@pytest.mark.parametrize(
+    ("payload", "reason"),
+    [
+        ({}, "neither source"),
+        ({"ids": []}, "an empty selection is not a source"),
+        ({"ids": [DOG_ID], "filter": {"splits": ["train"]}}, "both sources"),
+        ({"filter": {"quality_flag": "not-a-flag"}}, "unknown quality flag"),
+        ({"filter": {"splits": ["TRAIN"]}}, "malformed split name"),
+        ({"filter": {"unknown_field": 1}}, "unknown filter field"),
+    ],
+)
+def test_a_move_must_name_exactly_one_source(
+    client: TestClient, payload: dict[str, Any], reason: str
+) -> None:
+    """Ambiguous and empty requests are rejected, not guessed at."""
+    collection_id = _create(client, "Holdout")
+
+    response = client.post(f"/api/collections/{collection_id}/images", json=payload)
+
+    assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT, reason
+
+
+@pytest.mark.parametrize(
+    ("payload", "reason"),
+    [
+        ({"ids": [DOG_ID, SLIDE_ID]}, "explicit selection"),
+        ({"filter": {"splits": ["train"]}}, "filter-driven"),
+    ],
+)
+def test_an_oversized_move_is_refused_on_either_channel(
+    client_with_a_tiny_move_cap: TestClient, payload: dict[str, Any], reason: str
+) -> None:
+    """One ceiling, both channels.
+
+    The cost a move leaves behind is the override rows, and those are identical
+    whichever way the images were named — so bounding only the request body
+    would bound the wrong thing.
+    """
+    collection_id = _create(client_with_a_tiny_move_cap, "Holdout")
+
+    response = client_with_a_tiny_move_cap.post(
+        f"/api/collections/{collection_id}/images", json=payload
+    )
+
+    assert response.status_code == status.HTTP_413_CONTENT_TOO_LARGE, reason
+    assert "2" in response.json()["detail"]
+    assert _collections(client_with_a_tiny_move_cap)["Holdout"]["size"] == 0
+
+
+def test_moving_into_an_unknown_collection_is_a_404_even_when_nothing_moves(
+    client: TestClient,
+) -> None:
+    """The destination is checked before the selection is, not after.
+
+    A move whose every image resolves to a *reset* never reaches the store's
+    foreign key, so without an up-front check a typo'd destination would answer
+    200 and silently do nothing.
+    """
+    response = client.post("/api/collections/nope/images", json={"ids": [DOG_ID]})
+    matched = client.post("/api/collections/nope/images", json={"filter": {"splits": ["nothing"]}})
+
+    assert response.status_code == status.HTTP_404_NOT_FOUND
+    assert matched.status_code == status.HTTP_404_NOT_FOUND
+
+
 def test_filtering_the_gallery_by_collection(client: TestClient) -> None:
     """A collection is an ordinary filter dimension from the client's side."""
     collection_id = _create(client, "Holdout")

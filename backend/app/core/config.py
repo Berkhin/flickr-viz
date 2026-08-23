@@ -40,6 +40,13 @@ class Settings(BaseSettings):
         max_archive_images: Ceiling on how many images one ZIP download may
             contain. Roughly 8 000 JPEGs at a few hundred KB each is about a
             gigabyte, which is not a response to start streaming by accident.
+        max_collection_move_images: Ceiling on how many images one move may
+            re-assign, whether they were named as ids or matched by a filter.
+            Defaults to the size of the shipped corpus, so "quarantine every
+            weak caption" and even "move everything" both work here, while a
+            larger corpus refuses rather than silently making every filtered
+            query carry a few hundred kilobytes of id literals. The cost model
+            is in :class:`~app.exceptions.CollectionMoveTooLargeError`.
         clip_model_id: Bi-encoder used for *text* queries. It must be the same
             checkpoint the images were embedded with — a mismatch silently
             yields a shared space that isn't shared, and search degrades to
@@ -78,6 +85,7 @@ class Settings(BaseSettings):
     collections_db_file_name: str = "collections.db"
 
     max_archive_images: int = 2000
+    max_collection_move_images: int = 8000
 
     clip_model_id: str = "clip-ViT-B-32"
     torch_device: Literal["cpu"] = "cpu"

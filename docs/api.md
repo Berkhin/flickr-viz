@@ -38,7 +38,7 @@ not the application.
 | `POST` | `/api/collections` | Create one; `201`, or `409` on a duplicate name |
 | `PATCH` | `/api/collections/{id}` | Rename; `409` duplicate, `403` built-in, `404` unknown |
 | `DELETE` | `/api/collections/{id}` | `204`; `403` built-in; members revert to their split |
-| `POST` | `/api/collections/{id}/images` | Move images in; returns `{moved, unchanged, unknown}` |
+| `POST` | `/api/collections/{id}/images` | Move images in, by `ids` **or** by `filter`; returns `{moved, unchanged, unknown}`; `413` above the cap |
 | `DELETE` | `/api/collections/{id}/images/{image_id}` | Drop one override; the image returns to its split |
 | `GET` | `/images/{file_name}` | Original JPEGs, served by `StaticFiles` |
 
@@ -196,6 +196,56 @@ they are not garbage-collected behind the user's back.
 *moved*, not by the corpus, so in normal use they are a handful. A user who re-partitions
 everything would produce a predicate of a few hundred kilobytes; that is stated in
 `filters.py` and deliberately not pre-optimised.
+
+### Moving images: two channels, one ceiling
+
+`POST /api/collections/{id}/images` takes **exactly one of** `ids` and `filter`, enforced by
+a `model_validator` in the same way `POST /api/search` requires exactly one of `query` and
+`image_id`. Both a missing source and two sources are a `422`, so the service never has to
+answer a request that means two things. An **empty** `ids` array counts as absent: it is the
+field's default, and treating it as "an explicit selection of nothing" would make a bare
+`{"filter": …}` a two-source request.
+
+```jsonc
+{"ids": ["1000268201_693b08cb0e", "…"]}          // an explicit selection
+{"filter": {"quality_flag": "weak-captions"}}    // everything that filter lists
+```
+
+The filter carries the same four dimensions every listing endpoint takes and is resolved
+through the same `FilterResolverDep`, so the set that moves is exactly the set the same
+filter shows in the grid — quality flags and collection membership included, neither of
+which is a property of a stored row. Those are precisely the sets worth quarantining, and
+they are scattered across the whole embedding cloud, so no rectangle drawn on the map can
+approximate them.
+
+The four filter fields are declared once, in `_CorpusFilterFields`, and inherited by
+`SearchRequest`, `_SelectionRequest` and `CollectionMoveFilter`. Three identical copies is
+the shape that drifts, and "the set you are looking at is the set you can move" only holds
+while all three stay identical.
+
+The service resolves the filter to ids and hands them to the **same** move path an explicit
+selection takes, so `{moved, unchanged, unknown}` and the
+move-to-your-own-split-clears-the-override rule keep working unchanged. `unknown` is
+therefore always empty on the filter channel — every id came out of the index a moment ago —
+and is still reported, because one shape for both channels is worth more than a field that
+sometimes is not there.
+
+**The cap is 8 000 images per move, and it applies to both channels** (`413` above it,
+naming the count and the ceiling, as `POST /export/images` does). The bound that matters is
+not the request body: a filter-driven move sends four short fields and can address the whole
+corpus. It is what the move *leaves behind*. Every override becomes a literal in the id lists
+`filters.py` embeds in every later filtered query — roughly 26 bytes per override at
+Flickr8k's ~22-character ids, so a fully re-partitioned 8 000-image corpus costs about 200 KB
+of predicate text on each filtered scan. The default is therefore "the whole shipped corpus,
+and no more": *quarantine every weak caption* works, *move all 8 000* works, and a larger
+corpus refuses rather than discovering the cost as a slow gallery. It is
+`FLICKR8K_MAX_COLLECTION_MOVE_IMAGES`, and `MAX_COLLECTION_MOVE_IMAGES` in `schemas.py`
+bounds the request array to match.
+
+**The destination is checked before the selection.** A move whose every image resolves to a
+*reset* — each one going back to its own split — never reaches the store's foreign key, so
+without an up-front existence check a typo'd destination would answer `200` and silently do
+nothing. Same for a filter that matches nothing.
 
 ## The image archive
 

@@ -677,6 +677,35 @@ def client_with_analysis(written_analysis: Path, client: TestClient) -> TestClie
     return client
 
 
+#: Move ceiling used by :func:`client_with_a_tiny_move_cap`. One, because the
+#: fixture corpus has three rows and the refusal has to be reachable without
+#: inventing 8 000 of them.
+TINY_MOVE_CAP: Final = 1
+
+
+@pytest.fixture
+def tiny_move_cap(monkeypatch: pytest.MonkeyPatch) -> int:
+    """Shrink ``max_collection_move_images`` before the app is constructed.
+
+    Declared *before* ``client`` in the signature of the fixture below, on the
+    same reasoning as ``written_analysis``: the setting is read once when the
+    lifespan builds the settings singleton, so it has to be in the environment
+    before the client fixture clears the cache.
+
+    Returns:
+        The ceiling that will be in force.
+    """
+    monkeypatch.setenv("FLICKR8K_MAX_COLLECTION_MOVE_IMAGES", str(TINY_MOVE_CAP))
+    return TINY_MOVE_CAP
+
+
+@pytest.fixture
+def client_with_a_tiny_move_cap(tiny_move_cap: int, client: TestClient) -> TestClient:
+    """A client whose move ceiling is one image."""
+    assert tiny_move_cap == TINY_MOVE_CAP
+    return client
+
+
 @pytest.fixture
 def client_with_projection(written_projection: Path, client: TestClient) -> TestClient:
     """A client whose application found a projection at startup.

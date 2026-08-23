@@ -16,9 +16,10 @@ from typing import Annotated, Any, Final
 
 from fastapi import APIRouter, HTTPException, Path, status
 
-from app.api.deps import CollectionServiceDep
+from app.api.deps import CollectionServiceDep, FilterResolverDep
 from app.exceptions import (
     BuiltinCollectionError,
+    CollectionMoveTooLargeError,
     CollectionNotFoundError,
     DuplicateCollectionNameError,
 )
@@ -60,6 +61,16 @@ def _forbidden(error: BuiltinCollectionError) -> HTTPException:
 def _conflict(error: DuplicateCollectionNameError) -> HTTPException:
     """Translate a name collision into a 409."""
     return HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(error))
+
+
+def _too_large(error: CollectionMoveTooLargeError) -> HTTPException:
+    """Translate an over-sized move into a 413.
+
+    413 rather than 400 or 422: the request is well-formed and every field is
+    valid — it is the *size* of what it addresses that is refused, which is the
+    same reasoning that gives ``POST /export/images`` its 413.
+    """
+    return HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail=str(error))
 
 
 @router.get(
@@ -169,26 +180,46 @@ async def delete_collection(
 @router.post(
     "/{collection_id}/images",
     response_model=CollectionMoveResponse,
-    summary="Move images into a collection",
-    responses={status.HTTP_404_NOT_FOUND: {"model": ErrorResponse}},
+    summary="Move images into a collection, by id or by filter",
+    responses={
+        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
+        status.HTTP_413_CONTENT_TOO_LARGE: {"model": ErrorResponse},
+    },
 )
 async def move_images(
     service: CollectionServiceDep,
     payload: CollectionMoveRequest,
+    resolve_filter: FilterResolverDep,
     collection_id: Annotated[CollectionId, Path(description="Destination collection.")],
 ) -> CollectionMoveResponse:
-    """Reassign images to a collection.
+    """Reassign images to a collection, named either explicitly or by filter.
 
     Moving to a built-in is allowed and is how an image is put back: the target
     being the image's own split clears the override rather than storing one.
 
+    The filter is resolved through the same ``FilterResolverDep`` every listing
+    endpoint uses, so "move everything matching what I am looking at" moves
+    exactly the set that filter lists — quality flags and collection membership
+    included, neither of which is a property of a stored row.
+
     Raises:
-        HTTPException: 404 when the destination collection does not exist.
+        HTTPException: 404 when the destination collection does not exist, 413
+            when the move would re-assign more images than the ceiling allows.
     """
     try:
-        moved, unchanged, unknown = await service.move_images(collection_id, payload.ids)
+        result = (
+            await service.move_images(collection_id, payload.ids)
+            if payload.filter is None
+            else await service.move_matching(
+                collection_id, resolve_filter(payload.filter.to_filter())
+            )
+        )
     except CollectionNotFoundError as error:
         raise _not_found(error) from error
+    except CollectionMoveTooLargeError as error:
+        raise _too_large(error) from error
+
+    moved, unchanged, unknown = result
     return CollectionMoveResponse(moved=moved, unchanged=unchanged, unknown=unknown)
 
 
