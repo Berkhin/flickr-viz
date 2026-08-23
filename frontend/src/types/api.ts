@@ -74,6 +74,25 @@ export type CaptionRetrieval = {
   captions: number
 }
 
+/**
+ * One collection's caption recall (`CollectionCaptionRecallResponse`).
+ *
+ * A *re-aggregation* of each image's median own-caption rank **against the full
+ * corpus** — not a ranking restricted to the collection, which would be a
+ * different and harder number needing `analyze.py` re-run per partition.
+ *
+ * Not comparable with {@link CaptionRetrieval}: the denominator here is
+ * `images`, there it is `captions`, and each image contributes the median of
+ * its own five rather than each caption counting separately.
+ */
+export type CollectionCaptionRecall = {
+  recall_at_1: number
+  recall_at_5: number
+  recall_at_10: number
+  /** Images in the collection carrying a measured rank; not its size. */
+  images: number
+}
+
 /** Corpus-level counts (`DatasetStatsResponse`). */
 export type DatasetStats = {
   total_images: number
@@ -98,9 +117,20 @@ export type DatasetStats = {
    */
   max_archive_images: number
   near_duplicate_images: number | null
-  /** Near-duplicate pairs spanning two splits — the evaluation-leakage count. */
+  /**
+   * Near-duplicate pairs spanning two **splits** — the evaluation-leakage count
+   * against the dataset's own partition. Never moves; that is the point of it.
+   */
   cross_split_duplicate_pairs: number | null
+  /**
+   * The same pairs counted against the user's **collections**. Falls as leaking
+   * images are quarantined together, while the figure above holds — which is
+   * how the effect of a re-partition becomes visible rather than assumed.
+   */
+  cross_collection_duplicate_pairs: number | null
   caption_retrieval: CaptionRetrieval | null
+  /** Per-collection caption recall, keyed by collection id. */
+  caption_recall_by_collection: Record<string, CollectionCaptionRecall> | null
 }
 
 /** One ranked hit (`SearchResultResponse`). */

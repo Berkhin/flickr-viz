@@ -20,8 +20,9 @@ import {
 } from '@/features/collections/useCollectionMutations'
 import { useCollections } from '@/features/collections/useCollections'
 import { withoutCollection, type ImageFilter } from '@/features/filters/image-filter'
+import { useDatasetStats } from '@/features/stats/useDatasetStats'
 import { MAX_COLLECTION_NAME_LENGTH } from '@/lib/api-client'
-import type { Collection } from '@/types/api'
+import type { Collection, CollectionCaptionRecall } from '@/types/api'
 
 type CollectionManagerDialogProps = {
   open: boolean
@@ -32,18 +33,33 @@ type CollectionManagerDialogProps = {
 
 type CollectionRowProps = {
   collection: Collection
+  /** Caption recall over this collection's images, when it was measured. */
+  recall: CollectionCaptionRecall | undefined
   onDelete: (collectionId: string) => void
   deleting: boolean
 }
 
 /**
- * One collection, with its edit controls.
+ * One collection, with its edit controls and its caption-recall figure.
  *
- * Built-ins render without them rather than with disabled ones: they are not a
- * capability the user is temporarily lacking, they are a different kind of
- * thing — the dataset's own partition, which the overlay has no authority over.
+ * Built-ins render without the edit controls rather than with disabled ones:
+ * they are not a capability the user is temporarily lacking, they are a
+ * different kind of thing — the dataset's own partition, which the overlay has
+ * no authority over.
+ *
+ * The recall figure is the reason this dialog is worth opening after a move
+ * rather than only before one. Its label says "median rank vs. full corpus"
+ * because that is what the number is: a re-aggregation of ranks `analyze.py`
+ * computed against all 8 000 images, not a ranking re-run inside the
+ * collection. Calling it plain "R@1" beside the footer's corpus figure would
+ * invite comparing two numbers with different denominators.
  */
-function CollectionRow({ collection, onDelete, deleting }: CollectionRowProps): JSX.Element {
+function CollectionRow({
+  collection,
+  recall,
+  onDelete,
+  deleting,
+}: CollectionRowProps): JSX.Element {
   const [draft, setDraft] = useState<string | null>(null)
   const rename = useRenameCollection()
 
@@ -61,6 +77,14 @@ function CollectionRow({ collection, onDelete, deleting }: CollectionRowProps): 
       {draft === null ? (
         <>
           <span className="flex-1 truncate text-sm">{collection.name}</span>
+          {recall !== undefined && (
+            <span
+              className="font-mono text-xs tabular-nums text-muted-foreground"
+              title={`${(recall.recall_at_1 * 100).toFixed(1)}% of this collection's ${recall.images.toLocaleString()} measured images are retrieved first by their own captions, ranked against the whole 8 000-image corpus (R@5 ${(recall.recall_at_5 * 100).toFixed(1)}%, R@10 ${(recall.recall_at_10 * 100).toFixed(1)}%). Each image contributes the median rank of its five captions, so this is not comparable with the corpus caption R@1 in the footer, which counts captions.`}
+            >
+              R@1 {(recall.recall_at_1 * 100).toFixed(1)}%
+            </span>
+          )}
           <span className="font-mono text-xs tabular-nums text-muted-foreground">
             {collection.size.toLocaleString()}
           </span>
@@ -142,6 +166,7 @@ export function CollectionManagerDialog({
   onChange,
 }: CollectionManagerDialogProps): JSX.Element {
   const { data, status, error } = useCollections()
+  const { data: stats } = useDatasetStats()
   const [name, setName] = useState('')
   const create = useCreateCollection()
   const remove = useDeleteCollection()
@@ -204,6 +229,7 @@ export function CollectionManagerDialog({
               <CollectionRow
                 key={collection.id}
                 collection={collection}
+                recall={stats?.caption_recall_by_collection?.[collection.id]}
                 onDelete={handleDelete}
                 deleting={remove.isPending}
               />

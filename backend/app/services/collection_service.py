@@ -65,37 +65,48 @@ class CollectionService:
         sizes = await self.size_by_collection()
         return await anyio.to_thread.run_sync(partial(self._collections.list_collections, sizes))
 
+    async def membership(self) -> dict[str, list[str]]:
+        """Group every image in the index by its effective collection.
+
+        One scan of ``(id, split)`` joined against the overrides, rather than a
+        lookup per moved image. That matters at the far end of the range this
+        feature now allows: a fully re-partitioned corpus has 8 000 overrides,
+        and asking the index about them by id would build a 200 KB ``IN`` list
+        for what a single projection already answers.
+
+        Every split present in the index appears as a key even when nothing is
+        left in it, so a collection emptied by a move stays visible at zero
+        rather than vanishing from the filter bar with its images.
+
+        **Only overrides whose image is still in the index are honoured.** An id
+        absent from the projection is simply skipped, which is the signal
+        wanted: re-running ingestion with different ids leaves orphaned override
+        rows behind, and counting them would inflate a collection with images
+        that do not exist. They are otherwise harmless, so they are not
+        garbage-collected behind the user's back.
+
+        Returns:
+            Collection id to the ids of its members, in table scan order.
+        """
+        splits = await anyio.to_thread.run_sync(self._repository.split_by_id)
+        assignments = (await self.overlay()).assignments
+
+        grouped: dict[str, list[str]] = {split: [] for split in set(splits.values())}
+        for image_id, split in splits.items():
+            grouped.setdefault(assignments.get(image_id, split), []).append(image_id)
+        return grouped
+
     async def size_by_collection(self) -> dict[str, int]:
         """Count images per effective collection.
 
-        Starts from the ground-truth split counts, then applies each override:
-        one off the image's own split, one onto its target.
-
-        **Only overrides whose image is still in the index are counted.**
-        ``get_many_by_id`` omits ids that match nothing, and that omission is
-        exactly the signal: re-running ingestion with different ids leaves
-        orphaned override rows behind, and counting them would inflate every
-        collection with images that do not exist. The orphans are otherwise
-        harmless — an id in an ``IN`` list that matches no row — so they are not
-        garbage-collected here, merely not counted.
-
         Returns:
-            Row count per collection id.
+            Row count per collection id, derived from :meth:`membership` so the
+            counts and the memberships can never disagree.
         """
-        counts = await anyio.to_thread.run_sync(self._repository.count_by_split)
-        assignments = (await self.overlay()).assignments
-        if not assignments:
-            return counts
-
-        moved_ids = list(assignments)
-        known = await anyio.to_thread.run_sync(self._repository.get_many_by_id, moved_ids)
-        for image_id, target in assignments.items():
-            image = known.get(image_id)
-            if image is None:
-                continue
-            counts[image.split] = counts.get(image.split, 0) - 1
-            counts[target] = counts.get(target, 0) + 1
-        return counts
+        return {
+            collection_id: len(members)
+            for collection_id, members in (await self.membership()).items()
+        }
 
     async def create(self, name: str) -> str:
         """Create a user collection.

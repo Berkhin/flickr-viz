@@ -21,6 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_vali
 from app.models.domain import (
     CaptionRetrieval,
     Collection,
+    CollectionCaptionRecall,
     CollectionKind,
     DatasetStats,
     ExportFormat,
@@ -268,6 +269,38 @@ class CaptionRetrievalResponse(_ApiModel):
         )
 
 
+class CollectionCaptionRecallResponse(_ApiModel):
+    """One collection's caption recall, re-aggregated from per-image ranks.
+
+    Field names are deliberately *not* those of
+    :class:`CaptionRetrievalResponse`'s sibling concept: the denominator here is
+    ``images``, not ``captions``, and each image contributes the **median** of
+    its own captions' ranks rather than each caption contributing separately.
+    Shown as the same metric with a different filter, the two would mislead.
+    """
+
+    recall_at_1: float = Field(
+        description="Fraction of this collection's measured images whose median own-caption "
+        "rank against the FULL corpus is 1."
+    )
+    recall_at_5: float = Field(description="Fraction ranking 5 or better, on the same basis.")
+    recall_at_10: float = Field(description="Fraction ranking 10 or better, on the same basis.")
+    images: int = Field(
+        description="Images in this collection that carry a measured rank. Not the collection's "
+        "size — analyze.py --no-captions measures none of them."
+    )
+
+    @classmethod
+    def from_domain(cls, recall: CollectionCaptionRecall) -> CollectionCaptionRecallResponse:
+        """Map internal per-collection recall onto its wire representation."""
+        return cls(
+            recall_at_1=recall.recall_at_1,
+            recall_at_5=recall.recall_at_5,
+            recall_at_10=recall.recall_at_10,
+            images=recall.images,
+        )
+
+
 class ImagePageResponse(_ApiModel):
     """One page of image summaries, with the totals a paginator needs."""
 
@@ -326,10 +359,24 @@ class DatasetStatsResponse(_ApiModel):
     )
     cross_split_duplicate_pairs: int | None = Field(
         default=None,
-        description="Near-duplicate pairs spanning two splits — the evaluation-leakage count.",
+        description="Near-duplicate pairs spanning two splits — the evaluation-leakage count "
+        "against the dataset's own partition. Unaffected by collection moves, by construction.",
+    )
+    cross_collection_duplicate_pairs: int | None = Field(
+        default=None,
+        description="The same pairs counted against the *user's* partition. Falls as leaking "
+        "images are quarantined, while the figure above holds — which is how a researcher sees "
+        "that the move they made had the effect they wanted.",
     )
     caption_retrieval: CaptionRetrievalResponse | None = Field(
         default=None, description="Corpus recall of its own captions, if it was measured."
+    )
+    caption_recall_by_collection: dict[str, CollectionCaptionRecallResponse] | None = Field(
+        default=None,
+        description="Per-collection caption recall, keyed by collection id. A re-aggregation of "
+        "each image's median own-caption rank against the FULL corpus — not a ranking restricted "
+        "to the collection, and not comparable with caption_retrieval, whose denominator is "
+        "captions rather than images.",
     )
 
     @classmethod
@@ -351,10 +398,19 @@ class DatasetStatsResponse(_ApiModel):
             max_archive_images=max_archive_images,
             near_duplicate_images=stats.near_duplicate_images,
             cross_split_duplicate_pairs=stats.cross_split_duplicate_pairs,
+            cross_collection_duplicate_pairs=stats.cross_collection_duplicate_pairs,
             caption_retrieval=(
                 None
                 if stats.caption_retrieval is None
                 else CaptionRetrievalResponse.from_domain(stats.caption_retrieval)
+            ),
+            caption_recall_by_collection=(
+                None
+                if stats.caption_recall_by_collection is None
+                else {
+                    collection_id: CollectionCaptionRecallResponse.from_domain(recall)
+                    for collection_id, recall in stats.caption_recall_by_collection.items()
+                }
             ),
         )
 

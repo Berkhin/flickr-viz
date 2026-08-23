@@ -71,6 +71,11 @@ class AnalysisRepository:
             for image_id in (pair.a, pair.b)
         )
         self._weak_caption_ids = self._derive_weak_caption_ids(images)
+        self._caption_ranks: Mapping[str, int] = {
+            image_id: analysis.caption_rank
+            for image_id, analysis in images.items()
+            if analysis.caption_rank is not None
+        }
 
     @staticmethod
     def _derive_weak_caption_ids(images: Mapping[str, ImageAnalysis]) -> frozenset[str]:
@@ -189,6 +194,24 @@ class AnalysisRepository:
     def cross_split_pair_count(self) -> int:
         """How many pairs straddle a split boundary."""
         return sum(1 for pair in self._duplicate_pairs if pair.cross_split)
+
+    @property
+    def caption_ranks(self) -> Mapping[str, int]:
+        """Each measured image's median own-caption rank against the corpus.
+
+        Exposed as a mapping rather than looked up per image because the caller
+        that needs it — re-aggregating recall over a collection — needs all of
+        them at once, and 8 000 :meth:`get` calls to read one field each would
+        be a loop where a projection will do.
+
+        Derived once here rather than per request: like the id sets above, the
+        answer is constant for the life of the process.
+
+        Returns:
+            Image id to rank, omitting images with no measured rank (which is
+            every image when ``analyze.py --no-captions`` produced the file).
+        """
+        return self._caption_ranks
 
     def get(self, image_id: str) -> ImageAnalysis | None:
         """Return one image's measurements, or ``None`` if it has none."""

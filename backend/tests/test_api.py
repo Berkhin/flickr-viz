@@ -61,7 +61,9 @@ def test_stats_reports_totals_and_per_split_breakdown(client: TestClient) -> Non
         "max_archive_images": 2000,
         "near_duplicate_images": None,
         "cross_split_duplicate_pairs": None,
+        "cross_collection_duplicate_pairs": None,
         "caption_retrieval": None,
+        "caption_recall_by_collection": None,
     }
 
 
@@ -729,14 +731,127 @@ def test_inspecting_an_image_surfaces_its_nearest_neighbour(
 
 
 def test_stats_report_the_leakage_count(client_with_analysis: TestClient) -> None:
-    """The finding worth acting on gets a number on the dashboard."""
+    """The finding worth acting on gets a number on the dashboard.
+
+    Both readings of it, in fact: with nothing moved, the user's partition is
+    the dataset's, so the two leakage figures agree.
+    """
     body = client_with_analysis.get("/api/dataset/stats").json()
 
     assert body["analysis_available"] is True
     assert body["near_duplicate_images"] == 3
     assert body["cross_split_duplicate_pairs"] == 1
+    assert body["cross_collection_duplicate_pairs"] == 1
     assert body["caption_retrieval"]["recall_at_1"] == pytest.approx(0.29)
     assert body["caption_retrieval"]["captions"] == 14
+
+
+def test_quarantining_a_leaking_pair_drops_the_collection_leakage_only(
+    client_with_analysis: TestClient,
+) -> None:
+    """The measurement loop, closed — and the one that must not move, not moving.
+
+    The fixture's leaking pair is DOG (train) and CLIMB (validation). Collecting
+    both of them into one user collection means the pair no longer straddles a
+    *collection* boundary, so that figure falls to zero — while
+    ``cross_split_duplicate_pairs`` and ``images_by_split``, which every offline
+    leakage measurement is derived from, hold exactly where they were.
+
+    SLIDE goes along because it near-duplicates DOG too: leaving it behind would
+    move that second pair across the new boundary, which is correct behaviour
+    and would obscure what this test is about.
+    """
+    collection_id = _create(client_with_analysis, "Quarantine")
+    before = client_with_analysis.get("/api/dataset/stats").json()
+
+    client_with_analysis.post(
+        f"/api/collections/{collection_id}/images",
+        json={"ids": [DOG_ID, SLIDE_ID, CLIMB_ID]},
+    )
+    after = client_with_analysis.get("/api/dataset/stats").json()
+
+    assert before["cross_collection_duplicate_pairs"] == 1
+    assert after["cross_collection_duplicate_pairs"] == 0
+    assert after["cross_split_duplicate_pairs"] == before["cross_split_duplicate_pairs"] == 1
+    assert after["images_by_split"] == before["images_by_split"] == {"train": 2, "validation": 1}
+    assert after["images_by_collection"] == {"train": 0, "validation": 0, collection_id: 3}
+
+
+def test_splitting_a_duplicate_pair_apart_raises_the_collection_leakage(
+    client_with_analysis: TestClient,
+) -> None:
+    """The figure is live in both directions, not a one-way "improvement" counter.
+
+    DOG and SLIDE are near-duplicates inside one split, so they contribute
+    nothing to the ground-truth leakage count. Move one of them out and the
+    user's partition now has a duplicate straddling it — which is exactly the
+    mistake this number exists to make visible.
+    """
+    collection_id = _create(client_with_analysis, "Holdout")
+
+    client_with_analysis.post(f"/api/collections/{collection_id}/images", json={"ids": [SLIDE_ID]})
+    body = client_with_analysis.get("/api/dataset/stats").json()
+
+    assert body["cross_collection_duplicate_pairs"] == 2
+    assert body["cross_split_duplicate_pairs"] == 1
+
+
+def test_caption_recall_is_re_aggregated_per_collection(
+    client_with_analysis: TestClient,
+) -> None:
+    """Per-image ranks, filtered and counted over each collection.
+
+    The fixture ranks DOG 1, SLIDE 3 and CLIMB 4 000, so ``train`` retrieves half
+    its images first and all of them within five, while ``validation`` retrieves
+    none. Note the denominators: this is *images*, where ``caption_retrieval``
+    counts *captions* — the two are not the same metric with a filter on it.
+    """
+    body = client_with_analysis.get("/api/dataset/stats").json()
+
+    recall = body["caption_recall_by_collection"]
+    assert recall["train"] == {
+        "recall_at_1": pytest.approx(0.5),
+        "recall_at_5": pytest.approx(1.0),
+        "recall_at_10": pytest.approx(1.0),
+        "images": 2,
+    }
+    assert recall["validation"]["recall_at_1"] == pytest.approx(0.0)
+    assert recall["validation"]["images"] == 1
+
+
+def test_caption_recall_follows_a_move_and_omits_the_unmeasured(
+    client_with_analysis: TestClient,
+) -> None:
+    """A collection with no measured image is omitted, not reported as zero.
+
+    Zero would read as "these annotations are terrible" rather than "this was
+    not measured", and the difference matters most for the collection someone
+    just created.
+    """
+    collection_id = _create(client_with_analysis, "Weak")
+    empty_id = _create(client_with_analysis, "Untouched")
+
+    client_with_analysis.post(f"/api/collections/{collection_id}/images", json={"ids": [CLIMB_ID]})
+    recall = client_with_analysis.get("/api/dataset/stats").json()["caption_recall_by_collection"]
+
+    assert recall[collection_id] == {
+        "recall_at_1": pytest.approx(0.0),
+        "recall_at_5": pytest.approx(0.0),
+        "recall_at_10": pytest.approx(0.0),
+        "images": 1,
+    }
+    # validation is now empty and CLIMB's rank moved with it; both vanish rather
+    # than reporting a recall over nothing.
+    assert "validation" not in recall
+    assert empty_id not in recall
+
+
+def test_the_quality_figures_are_absent_without_an_analysis(client: TestClient) -> None:
+    """Both readings degrade together; neither is invented from the splits alone."""
+    body = client.get("/api/dataset/stats").json()
+
+    assert body["cross_collection_duplicate_pairs"] is None
+    assert body["caption_recall_by_collection"] is None
 
 
 @pytest.mark.parametrize(

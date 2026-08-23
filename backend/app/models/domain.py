@@ -96,6 +96,46 @@ class CaptionRetrieval:
 
 
 @dataclass(frozen=True, slots=True)
+class CollectionCaptionRecall:
+    """How well one collection's images are retrieved by their own captions.
+
+    **A re-aggregation, not a re-measurement, and the distinction is the whole
+    point.** ``scripts/analyze.py`` recorded, per image, the median position of
+    that image when each of its own captions is used as a query **against the
+    full corpus**. Restricting that existing per-image number to a subset and
+    counting is free. It answers "how well does this collection's annotation
+    hold up, ranked against everything?" — which is the question a quarantine
+    is checked against.
+
+    It is **not** "R@k with the gallery restricted to this collection". That is
+    a different and harder number — ranking 200 images against 200 rather than
+    against 8 000 — and would need `analyze.py` re-run per partition. Nothing
+    here approximates it, and the names are kept apart so the two cannot be
+    confused.
+
+    It is also **not comparable with** :class:`CaptionRetrieval`. That one's
+    denominator is *captions* (40 000 of them) and each is scored individually;
+    this one's denominator is *images*, each contributing the median of its own
+    five. The two therefore answer to different scales and must never be shown
+    as the same metric with a different filter.
+
+    Attributes:
+        recall_at_1: Fraction of this collection's measured images whose median
+            own-caption rank is 1.
+        recall_at_5: Fraction ranking 5 or better.
+        recall_at_10: Fraction ranking 10 or better.
+        images: How many of the collection's images carry a measured rank. Not
+            the collection's size: ``analyze.py --no-captions`` produces none,
+            and an image the analysis predates carries none either.
+    """
+
+    recall_at_1: float
+    recall_at_5: float
+    recall_at_10: float
+    images: int
+
+
+@dataclass(frozen=True, slots=True)
 class Collection:
     """One partition of the corpus as the researcher sees it.
 
@@ -434,8 +474,20 @@ class DatasetStats:
             pair, or ``None`` when no analysis has been computed.
         cross_split_duplicate_pairs: Near-duplicate pairs spanning two splits —
             the leakage count. ``None`` when no analysis has been computed.
+            **This one never moves**, by construction: it is derived from the
+            immutable ``split`` column.
+        cross_collection_duplicate_pairs: The same pairs, counted against the
+            *user's* partition instead. Both members are mapped through the
+            overlay, so quarantining one side of a leaking pair makes this fall
+            while the figure above holds — which is the only way a researcher
+            can see that the action they took had the effect they wanted.
+            ``None`` when no analysis has been computed.
         caption_retrieval: Corpus recall of its own captions, or ``None`` when
             the analysis was run with ``--no-captions``.
+        caption_recall_by_collection: The same measurement re-aggregated per
+            collection; see :class:`CollectionCaptionRecall` for what it is and,
+            more importantly, what it is not. ``None`` when the caption pass was
+            skipped.
     """
 
     total_images: int
@@ -443,7 +495,9 @@ class DatasetStats:
     images_by_collection: dict[str, int]
     near_duplicate_images: int | None = None
     cross_split_duplicate_pairs: int | None = None
+    cross_collection_duplicate_pairs: int | None = None
     caption_retrieval: CaptionRetrieval | None = None
+    caption_recall_by_collection: dict[str, CollectionCaptionRecall] | None = None
 
 
 @dataclass(frozen=True, slots=True)

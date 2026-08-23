@@ -27,7 +27,7 @@ not the application.
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/api/dataset/stats` | Total image count and per-split breakdown |
+| `GET` | `/api/dataset/stats` | Corpus counts, both partitions, both leakage figures, the archive ceiling |
 | `GET` | `/api/dataset?offset=&limit=` | Paginated summaries (`limit` ≤ 200, default 50) |
 | `GET` | `/api/dataset/{id}` | One image: `{image, analysis}`; `404` if absent |
 | `POST` | `/api/search` | CLIP search by text or by example; body carries exactly one of `query` / `image_id` |
@@ -93,6 +93,56 @@ These properties are worth stating because each fails silently rather than loudl
 - **With zero overrides the emitted SQL is byte-identical to what it was before
   collections existed** — `split IN ('train')`, nothing more. That is what makes the
   feature additive rather than a rewrite, and it has its own test.
+
+### `GET /api/dataset/stats` — every figure that can be read two ways, reported both ways
+
+| Ground truth (never moves) | The user's partition (follows moves) |
+|---|---|
+| `images_by_split` | `images_by_collection` |
+| `cross_split_duplicate_pairs` | `cross_collection_duplicate_pairs` |
+| `caption_retrieval` (corpus-wide) | `caption_recall_by_collection` |
+
+Reporting only the left column lets a researcher act on a finding and never see whether the
+action worked — which, for a data engineer, is the job. Reporting only the right column would
+quietly redefine what "test set" means. **The pairing is the point**, and it is what the
+footer renders.
+
+`cross_collection_duplicate_pairs` costs nothing and needs **no re-run of `analyze.py`**.
+Each entry in `duplicate_pairs[]` already carries both member ids *and* both their splits, so
+mapping each side through the collection overlay is two dictionary lookups per pair — 52
+pairs on the shipped corpus. Quarantine both sides of a leaking pair into one collection and
+this falls; separate a same-split duplicate pair and it rises. Both directions are tested.
+
+**It does not go to zero, and that is the honest answer, not a bug.** Measured on the live
+corpus: moving all 32 `cross-split-duplicate` images into one collection takes the figure from
+**22 to 8** while `cross_split_duplicate_pairs` stays at 22. Two things happen at once. Pairs
+whose *both* members were flagged end up together and stop crossing; but a quarantined image
+that also near-duplicates an image which stayed behind creates a *new* crossing, because the
+quarantine boundary is itself a boundary. A number that only ever went down would be measuring
+the intent rather than the partition.
+
+**`caption_recall_by_collection` is a re-aggregation, and is named so it cannot be mistaken
+for the harder thing.** `images[id].caption_rank` in the artefact is the median position of
+that image when each of its own captions is used as a query **against the whole corpus**.
+Restricting those existing numbers to a subset and counting is free, and it answers "how well
+does this collection's annotation hold up, ranked against everything?".
+
+It is **not** "R@k with the gallery restricted to collection X" — ranking 200 images against
+200 rather than against 8 000 is a different and much better-looking number, and would need
+`analyze.py` re-run per partition. Nothing here approximates it.
+
+It is also **not comparable with `caption_retrieval`**, which sits beside it: that one's
+denominator is *captions* (40 000, each scored individually), this one's is *images* (each
+contributing the median of its own five). Hence the different field name (`images`, not
+`captions`) and the spelled-out tooltip in the manager dialog. Collections with no measured
+image are **omitted** rather than reported as zero, because zero reads as "these annotations
+are terrible" rather than "this was not measured".
+
+Membership for all of this comes from one `(id, split)` projection joined against the
+overrides — measured at ~93 ms on the 8 000-row corpus, the same as the single-column
+`count_by_split`, because the scan is dominated by fixed overhead. That replaced a
+`get_many_by_id` over every overridden id, which at a full re-partition meant an 8 000-entry
+`IN` list to answer a question a projection already answers.
 
 ### `GET /api/dataset/{id}`
 
