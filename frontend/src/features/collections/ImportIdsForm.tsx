@@ -18,6 +18,19 @@ type ImportIdsFormProps = {
 /** Rows the textarea shows before it scrolls. */
 const TEXTAREA_ROWS = 3
 
+/** How many rejected or unknown ids to name before trailing off. */
+const NAMED_IN_REPORT = 3
+
+function plural(count: number, singular: string, many = `${singular}s`): string {
+  return count === 1 ? singular : many
+}
+
+/** Name the first few of a list, so the report is specific without being a wall. */
+function summarise(values: readonly string[]): string {
+  const named = values.slice(0, NAMED_IN_REPORT).join(', ')
+  return values.length > NAMED_IN_REPORT ? `${named}…` : named
+}
+
 /**
  * Bring a list of image ids in from outside the tool.
  *
@@ -132,9 +145,14 @@ export function ImportIdsForm({ collections }: ImportIdsFormProps): JSX.Element 
 
       {(parsed.malformed.length > 0 || parsed.duplicates > 0) && (
         <p className="text-xs text-muted-foreground">
-          {parsed.duplicates > 0 && `${parsed.duplicates.toLocaleString()} repeat(s) collapsed. `}
+          {parsed.duplicates > 0 &&
+            `${parsed.duplicates.toLocaleString()} ${plural(parsed.duplicates, 'repeat')} collapsed. `}
           {parsed.malformed.length > 0 &&
-            `${parsed.malformed.length.toLocaleString()} entr(y/ies) are not image ids and will not be sent: ${parsed.malformed.slice(0, 3).join(', ')}${parsed.malformed.length > 3 ? '…' : ''}`}
+            `${parsed.malformed.length.toLocaleString()} ${
+              parsed.malformed.length === 1
+                ? 'entry is not an image id'
+                : 'entries are not image ids'
+            } and will not be sent: ${summarise(parsed.malformed)}`}
         </p>
       )}
 
@@ -154,10 +172,7 @@ export function ImportIdsForm({ collections }: ImportIdsFormProps): JSX.Element 
             <span className="text-destructive">
               {' · '}
               {move.data.unknown.length.toLocaleString()} not in this corpus:{' '}
-              <span className="font-mono">
-                {move.data.unknown.slice(0, 3).join(', ')}
-                {move.data.unknown.length > 3 && '…'}
-              </span>
+              <span className="font-mono">{summarise(move.data.unknown)}</span>
             </span>
           )}
         </p>
