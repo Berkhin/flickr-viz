@@ -1,21 +1,23 @@
-import { useEffect, useState, type JSX, type ReactNode } from 'react'
+import { useEffect, useState, type JSX } from 'react'
 
-import { AlertTriangle, Copy, FileWarning, FilterX, Tag } from 'lucide-react'
+import { AlertTriangle, Copy, FileWarning, FilterX, Settings2, Tag } from 'lucide-react'
 
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { Skeleton } from '@/components/ui/skeleton'
+import { CollectionChips } from '@/features/collections/CollectionChips'
+import { CollectionManagerDialog } from '@/features/collections/CollectionManagerDialog'
+import { MoveToCollectionMenu } from '@/features/collections/MoveToCollectionMenu'
+import { Chip } from '@/features/filters/Chip'
 import { useDebouncedValue } from '@/features/filters/useDebouncedValue'
+import { useFilteredTotal } from '@/features/gallery/useImageList'
 import {
   EMPTY_IMAGE_FILTER,
   MAX_CAPTION_FILTER_LENGTH,
   isFilterActive,
   toggleQualityFlag,
-  toggleSplit,
   type ImageFilter,
 } from '@/features/filters/image-filter'
 import { useDatasetStats } from '@/features/stats/useDatasetStats'
-import { cn } from '@/lib/utils'
 import type { QualityFlag } from '@/types/api'
 
 /** Quiet period before a caption keystroke becomes a request. */
@@ -25,9 +27,9 @@ const CAPTION_DEBOUNCE_MS = 300
  * The data-quality findings, as controls.
  *
  * Each is a *finding* rather than a property — the offline pass computed it —
- * but presenting them here, beside the split and caption filters, is what makes
- * them reachable through the grid, the map and the export instead of needing a
- * report view of their own.
+ * but presenting them here, beside the collection and caption filters, is what
+ * makes them reachable through the grid, the map and the export instead of
+ * needing a report view of their own.
  */
 const QUALITY_FLAGS: readonly {
   flag: QualityFlag
@@ -61,58 +63,20 @@ type FilterBarProps = {
   onChange: (filter: ImageFilter) => void
 }
 
-type ChipProps = {
-  selected: boolean
-  onToggle: () => void
-  title?: string
-  children: ReactNode
-}
-
-/** Shared toggle affordance, so a split and a finding read as the same kind of control. */
-function Chip({ selected, onToggle, title, children }: ChipProps): JSX.Element {
-  return (
-    <button
-      type="button"
-      onClick={onToggle}
-      aria-pressed={selected}
-      title={title}
-      className={cn(
-        'inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors',
-        'focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none',
-        selected
-          ? 'border-transparent bg-primary text-primary-foreground'
-          : 'border-border text-muted-foreground hover:border-foreground/25 hover:text-foreground',
-      )}
-    >
-      {children}
-    </button>
-  )
-}
-
-type SplitChipProps = {
-  split: string
-  count: number
-  selected: boolean
-  onToggle: () => void
-}
-
-/** One split, as a toggle. */
-function SplitChip({ split, count, selected, onToggle }: SplitChipProps): JSX.Element {
-  return (
-    <Chip selected={selected} onToggle={onToggle}>
-      {split}
-      <span className="font-mono tabular-nums opacity-70">{count.toLocaleString()}</span>
-    </Chip>
-  )
-}
-
 /**
  * Corpus filters, applied to both the browse grid and the ranked search.
  *
- * The split list is read from the stats endpoint rather than hardcoded: a
- * `--limit`ed ingestion run legitimately contains only `train`, and offering a
- * `test` toggle that can only ever return nothing would be a lie about the
- * data.
+ * The **Collection** group replaces what used to be a Split group. The three
+ * built-in collections *are* the splits, so nothing is lost — but the sizes now
+ * come from `GET /api/collections` and therefore follow the user's moves, which
+ * `images_by_split` deliberately does not.
+ *
+ * Two different combination rules live in this bar, and keeping them in
+ * separate visual groups is load-bearing: selections *within* the collection
+ * group union with each other, while the group as a whole intersects the
+ * caption and quality filters. Merging collection chips into a shared row with
+ * the quality flags would put controls with different semantics into one group,
+ * which is how a filter bar starts lying about what it is showing.
  *
  * The caption field keeps a local draft and lifts it on a debounce, because
  * every commit costs the backend a filtered scan plus a count. That draft is
@@ -121,14 +85,15 @@ function SplitChip({ split, count, selected, onToggle }: SplitChipProps): JSX.El
  * helpfully push straight back up.
  *
  * The quality row appears only when the offline analysis exists. A control that
- * can only ever return nothing is worse than no control — and unlike the split
- * list, whose absence would be invisible, these are the findings the tool most
- * wants to lead with when they are available.
+ * can only ever return nothing is worse than no control.
  */
 export function FilterBar({ filter, onChange }: FilterBarProps): JSX.Element {
   const { data, status } = useDatasetStats()
   const [captionDraft, setCaptionDraft] = useState(filter.captionContains)
+  const [managerOpen, setManagerOpen] = useState(false)
   const debouncedCaption = useDebouncedValue(captionDraft.trim(), CAPTION_DEBOUNCE_MS)
+  const matching = useFilteredTotal(filter)
+  const filtered = isFilterActive(filter)
 
   useEffect(() => {
     // Guarded rather than unconditional: `filter` is a fresh object on every
@@ -146,23 +111,19 @@ export function FilterBar({ filter, onChange }: FilterBarProps): JSX.Element {
     <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
       <div className="flex items-center gap-2">
         <span className="text-xs font-medium tracking-wide text-muted-foreground uppercase">
-          Split
+          Collection
         </span>
-        {status === 'success' ? (
-          <div className="flex flex-wrap gap-1.5">
-            {Object.entries(data.images_by_split).map(([split, count]) => (
-              <SplitChip
-                key={split}
-                split={split}
-                count={count}
-                selected={filter.splits.includes(split)}
-                onToggle={() => onChange(toggleSplit(filter, split))}
-              />
-            ))}
-          </div>
-        ) : (
-          <Skeleton className="h-6 w-40" />
-        )}
+        <CollectionChips filter={filter} onChange={onChange} />
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-sm"
+          onClick={() => setManagerOpen(true)}
+          title="Create, rename and delete collections"
+        >
+          <Settings2 aria-hidden="true" />
+          <span className="sr-only">Manage collections</span>
+        </Button>
       </div>
 
       <div className="relative min-w-56 flex-1">
@@ -202,12 +163,43 @@ export function FilterBar({ filter, onChange }: FilterBarProps): JSX.Element {
         </div>
       )}
 
-      {isFilterActive(filter) && (
-        <Button type="button" variant="ghost" size="sm" onClick={handleClear}>
-          <FilterX aria-hidden="true" />
-          Clear filters
-        </Button>
+      {filtered && (
+        <div className="flex items-center gap-2">
+          {/*
+            The set you are looking at is the set you can move, in one action.
+            The count comes from the same `total` the grid renders — the same
+            query, the same cache entry — because a control that promises a
+            different number from the one on screen is worse than none.
+
+            Shown only when a filter is active. Unfiltered, this would be a
+            one-click "move all 8 000 images", which is legal, occasionally
+            wanted, and not something to leave sitting in a toolbar aimed at
+            nobody.
+
+            "matching the filter", spelled out, because a search can be running
+            at the same time: the ranked view then shows twenty hits while this
+            still addresses everything the *filter* selects. The move endpoint
+            has no ranking channel, and a label reading "Move 2 014…" beside
+            twenty results would be read as being about the twenty.
+          */}
+          <MoveToCollectionMenu
+            source={{ kind: 'filter', filter }}
+            count={matching ?? 0}
+            label={`Move ${(matching ?? 0).toLocaleString()} matching the filter…`}
+          />
+          <Button type="button" variant="ghost" size="sm" onClick={handleClear}>
+            <FilterX aria-hidden="true" />
+            Clear filters
+          </Button>
+        </div>
       )}
+
+      <CollectionManagerDialog
+        open={managerOpen}
+        onOpenChange={setManagerOpen}
+        filter={filter}
+        onChange={onChange}
+      />
     </div>
   )
 }

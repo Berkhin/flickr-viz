@@ -1,6 +1,6 @@
 import type { JSX } from 'react'
 
-import { Copy, Search } from 'lucide-react'
+import { Copy, Loader2, Search, Undo2 } from 'lucide-react'
 
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -13,6 +13,9 @@ import {
 } from '@/components/ui/dialog'
 import { Skeleton } from '@/components/ui/skeleton'
 import { ErrorNotice } from '@/components/StatusPanel'
+import { MoveToCollectionMenu } from '@/features/collections/MoveToCollectionMenu'
+import { useCollectionLabel } from '@/features/collections/useCollectionLabel'
+import { useResetImage } from '@/features/collections/useCollectionMutations'
 import type { GalleryItem } from '@/features/gallery/gallery-item'
 import { useImageDetail } from '@/features/inspector/useImageDetail'
 import { resolveImageUrl } from '@/lib/api-client'
@@ -119,7 +122,13 @@ export function ImageInspectorDialog({
   onInspect,
 }: ImageInspectorDialogProps): JSX.Element {
   const { data, error, status } = useImageDetail(item?.id ?? null)
+  const reset = useResetImage()
+  const collectionLabel = useCollectionLabel()
   const detail = data?.image
+  // `null` while the collection list loads, or once a collection is deleted.
+  // The id stays the value every comparison and mutation below uses; only the
+  // rendered text changes, so a pending lookup cannot break the move menu.
+  const collectionName = detail === undefined ? null : collectionLabel(detail.collection)
 
   return (
     <Dialog open={item !== null} onOpenChange={(open) => !open && onClose()}>
@@ -156,7 +165,23 @@ export function ImageInspectorDialog({
 
             <div className="space-y-3">
               <div className="flex flex-wrap items-center gap-2">
-                <Badge variant="secondary">{data.image.split}</Badge>
+                {/*
+                  When the collection differs from the split, BOTH are shown,
+                  as `train → my-holdout`. That visible pairing is what stops a
+                  re-partition from quietly corrupting someone's reading of the
+                  leakage numbers: those are computed from the split, and the
+                  split is still what it always was.
+                */}
+                {data.image.collection === data.image.split || collectionName === null ? (
+                  <Badge variant="secondary">{data.image.split}</Badge>
+                ) : (
+                  <Badge
+                    variant="secondary"
+                    title="Dataset split → your collection. The split is unchanged."
+                  >
+                    {data.image.split} → {collectionName}
+                  </Badge>
+                )}
                 {item?.score !== undefined && (
                   <Badge className="font-mono tabular-nums">
                     similarity {item.score.toFixed(4)}
@@ -172,6 +197,33 @@ export function ImageInspectorDialog({
                   <Search aria-hidden="true" />
                   Find similar
                 </Button>
+                <MoveToCollectionMenu
+                  source={{ kind: 'ids', ids: [data.image.id] }}
+                  count={1}
+                  currentCollectionId={data.image.collection}
+                />
+                {data.image.collection !== data.image.split && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    disabled={reset.isPending}
+                    onClick={() =>
+                      reset.mutate({
+                        collectionId: data.image.collection,
+                        imageId: data.image.id,
+                      })
+                    }
+                    title={`Drop the override and return this image to the ${data.image.split} split`}
+                  >
+                    {reset.isPending ? (
+                      <Loader2 className="animate-spin" aria-hidden="true" />
+                    ) : (
+                      <Undo2 aria-hidden="true" />
+                    )}
+                    Return to {data.image.split}
+                  </Button>
+                )}
               </div>
 
               {data.analysis !== null && (

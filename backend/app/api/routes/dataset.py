@@ -37,11 +37,12 @@ async def get_dataset_stats(
     service: DatasetServiceDep,
     resources: ResourcesDep,
 ) -> DatasetStatsResponse:
-    """Return the corpus counts, plus whether the map view is available.
+    """Return the corpus counts, plus what the client needs to render controls.
 
-    The availability flag rides along here rather than living on its own
-    endpoint so the client learns it in a request it already makes on load, and
-    can render the navigation correctly the first time.
+    The availability flags ride along here rather than living on their own
+    endpoint so the client learns them in a request it already makes on load,
+    and can render the navigation correctly the first time instead of
+    discovering a missing artefact through an empty view.
     """
     stats = await service.get_stats()
     return DatasetStatsResponse.from_domain(

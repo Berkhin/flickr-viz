@@ -191,9 +191,27 @@ export function normaliseBox(box: ScreenBox): {
   }
 }
 
-/** Indices of every point inside a screen-space rectangle. */
+/**
+ * Indices of every point inside a screen-space rectangle *that matches the filter*.
+ *
+ * `matches` is required rather than optional, so that adding a caller cannot
+ * silently reintroduce a geometry-only selection. It is the same per-point flag
+ * the renderer uses to dim non-matching points, so what the rectangle picks up
+ * is exactly what the user can see inside it — and the selection feeds a bulk
+ * write, where the difference is not cosmetic. Measured on the real corpus with
+ * the Weak-captions filter active (200 of 8 000 matching), one drag over the
+ * dense lobe returned **5 379** points, of which 98 actually matched.
+ *
+ * With no filter active every point matches and this is a no-op, which is the
+ * property that makes the fix additive rather than a behaviour change.
+ *
+ * A point whose index is beyond `matches` is treated as non-matching: the two
+ * arrays are built from the same `points` array by the caller, so a
+ * disagreement is a bug, and dropping is the safe direction for a write.
+ */
 export function pointsInBox(
   positions: Float32Array,
+  matches: readonly boolean[],
   box: ScreenBox,
   viewport: Viewport,
   size: CanvasSize,
@@ -203,6 +221,7 @@ export function pointsInBox(
 
   const selected: number[] = []
   for (let index = 0; index < positions.length; index += 2) {
+    if (matches[index / 2] !== true) continue
     const screenX = originX + (positions[index] ?? 0) * pixelsPerUnit
     const screenY = originY - (positions[index + 1] ?? 0) * pixelsPerUnit
     if (screenX >= x && screenX <= x + width && screenY >= y && screenY <= y + height) {

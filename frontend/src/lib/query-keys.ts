@@ -33,4 +33,15 @@ export const queryKeys = {
     target: (target: SearchTarget | null, limit: number, filter: ImageFilter) =>
       [...queryKeys.search.all, { target, limit, filter: filterCacheKey(filter) }] as const,
   },
+  /**
+   * The user's partition overlay.
+   *
+   * Unlike every other key here this one addresses *mutable* state, so it is
+   * the one thing in the app that genuinely goes stale. See
+   * `useCollectionMutations` for what has to be invalidated alongside it.
+   */
+  collections: {
+    all: ['collections'] as const,
+    list: () => [...queryKeys.collections.all, 'list'] as const,
+  },
 } as const

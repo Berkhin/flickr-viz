@@ -26,6 +26,15 @@ recalling an API (CLAUDE.md §6):
 
 Predicate strings themselves are built in :mod:`app.repositories.filters`; this
 module only decides which query to run and how to map rows back to the domain.
+
+**The API never writes to this table.** It is a pure reader of what
+``scripts/ingest.py`` produces, which is what makes the ``split`` column
+trustworthy ground truth and lets the scan order below be treated as stable.
+User-created collections re-partition the corpus *without* touching it: they
+live in a separate store owned by :mod:`app.repositories.collection_repository`
+and are applied as an overlay above this layer. That separation is deliberate —
+``scripts/analyze.py`` derives cross-split duplicate leakage from these splits,
+and a re-partition that overwrote them would make the measurement quietly wrong.
 """
 
 from __future__ import annotations
@@ -150,6 +159,56 @@ class ImageRepository:
         projection = table.search().select(["split"]).limit(None).to_arrow()
         splits = cast(list[str], projection.column("split").to_pylist())
         return dict(Counter(splits).most_common())
+
+    def split_by_id(self) -> dict[str, str]:
+        """Return every image's ground-truth split, keyed by id.
+
+        The two-column counterpart to :meth:`count_by_split`, and measured at
+        the same cost: on the 8 000-row corpus both take ~93 ms, because the
+        scan is dominated by fixed overhead rather than by the extra string
+        column. That is what makes "which collection is each image effectively
+        in" answerable without a query per image — the overlay store knows only
+        the *overrides*, so the default half of every image's membership lives
+        here.
+
+        Returns:
+            Image id to split name, for the whole corpus.
+        """
+        table = self._require_table()
+        projection = table.search().select(["id", "split"]).limit(None).to_arrow()
+        ids = cast(list[str], projection.column("id").to_pylist())
+        splits = cast(list[str], projection.column("split").to_pylist())
+        return dict(zip(ids, splits, strict=True))
+
+    def list_ids(self, image_filter: ImageFilter | None, *, limit: int) -> list[str]:
+        """Return the ids of the images a filter selects.
+
+        Projects the ``id`` column alone, on the same reasoning as
+        :meth:`count_by_split`: pulling whole rows would drag a 512-d vector
+        along per image to collect a string. This is what turns a filter into
+        something the collection overlay can act on, since an override is keyed
+        by id and the overlay store knows nothing about the index.
+
+        Args:
+            image_filter: Narrowing to apply, or ``None`` for the whole corpus.
+            limit: Maximum ids to return. Required rather than defaulted: every
+                caller has a ceiling in mind, and an accidental whole-corpus
+                read here becomes an 8 000-entry ``IN`` list downstream.
+
+        Returns:
+            Matching ids in table scan order, empty when ``limit`` is not
+            positive — the honest answer for "give me none of them", and one
+            LanceDB's builder would otherwise have to be asked to express.
+        """
+        if limit < 1:
+            return []
+        table = self._require_table()
+        query = table.search().select(["id"])
+        expression = build_filter_expression(image_filter)
+        if expression is not None:
+            query = query.where(expression)
+        projection = query.limit(limit).to_arrow()
+        return cast(list[str], projection.column("id").to_pylist())
 
     def list_summaries(
         self,
@@ -337,21 +396,33 @@ class ImageRepository:
 
 
 def _to_summary(row: dict[str, Any]) -> ImageSummary:
-    """Build a summary from one projected LanceDB row."""
+    """Build a summary from one projected LanceDB row.
+
+    ``collection`` is seeded from the row's own split. This module knows nothing
+    about the overlay store and must not — a service stamps the effective value
+    afterwards. Seeding it here rather than defaulting the field means a
+    forgotten stamp shows the image in its real split instead of an empty
+    string.
+    """
     return ImageSummary(
         id=str(row["id"]),
         file_name=str(row["file_name"]),
         split=str(row["split"]),
+        collection=str(row["split"]),
     )
 
 
 def _to_detail(row: dict[str, Any]) -> ImageDetail:
-    """Build a detail record from one projected LanceDB row."""
+    """Build a detail record from one projected LanceDB row.
+
+    ``collection`` is seeded from the split; see :func:`_to_summary`.
+    """
     captions = cast(list[Any], row.get("captions") or [])
     return ImageDetail(
         id=str(row["id"]),
         file_name=str(row["file_name"]),
         split=str(row["split"]),
+        collection=str(row["split"]),
         captions=[str(caption) for caption in captions],
     )
 

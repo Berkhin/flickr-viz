@@ -11,6 +11,8 @@ import {
   type ImageFilter,
 } from '@/features/filters/image-filter'
 import type {
+  Collection,
+  CollectionMove,
   DatasetStats,
   ExportFormat,
   ImagePage,
@@ -42,6 +44,9 @@ const API_PREFIX = '/api'
  * so drift between the two contracts is a one-file grep.
  */
 export const MAX_QUERY_LENGTH = 500
+
+/** Mirrors `MAX_COLLECTION_NAME_LENGTH` in backend/app/models/schemas.py. */
+export const MAX_COLLECTION_NAME_LENGTH = 64
 
 /**
  * Status carried by an {@link ApiError} that never reached the server.
@@ -136,6 +141,23 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   }
 
   return (await response.json()) as T
+}
+
+/**
+ * Issue a request whose success carries no body.
+ *
+ * Separate from {@link request} rather than a special case inside it: the
+ * collection deletes answer `204 No Content`, and calling `response.json()` on
+ * an empty body throws a parse error that would surface as a failed mutation
+ * for a request that actually succeeded.
+ */
+async function requestNoContent(path: string, init?: RequestInit): Promise<void> {
+  const response = await send(`${API_BASE_URL}${API_PREFIX}${path}`, init)
+
+  if (!response.ok) {
+    const body: unknown = await response.json().catch(() => null)
+    throw new ApiError(response.status, extractDetail(body, response.statusText))
+  }
 }
 
 /**
@@ -275,6 +297,110 @@ export function exportImages(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
+    signal,
+  })
+}
+
+/** List every collection with its current size, built-ins first. */
+export function fetchCollections(signal?: AbortSignal): Promise<Collection[]> {
+  return request<Collection[]>('/collections', { signal })
+}
+
+/** Create a user collection. Rejects with a 409 `ApiError` on a duplicate name. */
+export function createCollection(name: string, signal?: AbortSignal): Promise<Collection> {
+  return request<Collection>('/collections', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name }),
+    signal,
+  })
+}
+
+/** Rename a user collection. 403 for a built-in, 409 for a duplicate name. */
+export function renameCollection(
+  collectionId: string,
+  name: string,
+  signal?: AbortSignal,
+): Promise<Collection> {
+  return request<Collection>(`/collections/${encodeURIComponent(collectionId)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name }),
+    signal,
+  })
+}
+
+/** Delete a user collection; its images revert to their splits. 403 for a built-in. */
+export function deleteCollection(collectionId: string, signal?: AbortSignal): Promise<void> {
+  return requestNoContent(`/collections/${encodeURIComponent(collectionId)}`, {
+    method: 'DELETE',
+    signal,
+  })
+}
+
+/**
+ * Which images a move addresses.
+ *
+ * A union rather than two optional fields, for the same reason
+ * {@link SearchTarget} is one: the backend requires exactly one of `ids` and
+ * `filter` and rejects a body carrying both, so a shape that cannot express the
+ * invalid state cannot send the invalid request.
+ *
+ * The `filter` arm is what makes "quarantine the 200 weak captions" a single
+ * action — that set is scattered across the whole embedding cloud, so no
+ * rectangle on the map can approximate it and no one is going to click 200
+ * times.
+ */
+export type CollectionMoveSource =
+  | {
+      kind: 'ids'
+      ids: readonly string[]
+      /**
+       * How the ids were chosen, recorded as the batch's provenance. Omitted
+       * means `manual`. A pasted list and a lassoed one arrive at the API
+       * identically, so only the caller can tell them apart.
+       */
+      origin?: 'manual' | 'import'
+    }
+  | { kind: 'filter'; filter: ImageFilter }
+
+/**
+ * Move images into a collection, reporting what changed and what was unknown.
+ *
+ * `unknown` is always empty on the filter channel — every id came out of the
+ * index server-side — and is the reporting channel that matters when a list of
+ * ids was pasted in from somewhere else.
+ *
+ * A selection larger than the server's ceiling fails with a 413 before anything
+ * is written, which surfaces here as an `ApiError`.
+ */
+export function moveImagesToCollection(
+  collectionId: string,
+  source: CollectionMoveSource,
+  signal?: AbortSignal,
+): Promise<CollectionMove> {
+  const body =
+    source.kind === 'ids'
+      ? { ids: [...source.ids], origin: source.origin ?? 'manual' }
+      : { filter: filterRequestFields(source.filter) }
+
+  return request<CollectionMove>(`/collections/${encodeURIComponent(collectionId)}/images`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+    signal,
+  })
+}
+
+/** Drop one image's override, returning it to its ground-truth split. */
+export function resetImageCollection(
+  collectionId: string,
+  imageId: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  const collection = encodeURIComponent(collectionId)
+  return requestNoContent(`/collections/${collection}/images/${encodeURIComponent(imageId)}`, {
+    method: 'DELETE',
     signal,
   })
 }

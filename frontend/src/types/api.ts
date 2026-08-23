@@ -14,8 +14,17 @@
 export type ImageSummary = {
   id: string
   file_name: string
-  /** Dataset split: `train`, `validation`, or `test` in the shipped corpus. */
+  /**
+   * Dataset split: `train`, `validation`, or `test` in the shipped corpus.
+   * Immutable ground truth — a collection move never changes it.
+   */
   split: string
+  /**
+   * The collection this image currently sits in. Equal to `split` unless the
+   * user has moved it. Shown beside the split wherever the two differ, so a
+   * re-partition never quietly redefines what "test set" means.
+   */
+  collection: string
   /** Root-relative, e.g. `/images/1000268201_693b08cb0e.jpg`. */
   image_url: string
 }
@@ -65,11 +74,35 @@ export type CaptionRetrieval = {
   captions: number
 }
 
+/**
+ * One collection's caption recall (`CollectionCaptionRecallResponse`).
+ *
+ * A *re-aggregation* of each image's median own-caption rank **against the full
+ * corpus** — not a ranking restricted to the collection, which would be a
+ * different and harder number needing `analyze.py` re-run per partition.
+ *
+ * Not comparable with {@link CaptionRetrieval}: the denominator here is
+ * `images`, there it is `captions`, and each image contributes the median of
+ * its own five rather than each caption counting separately.
+ */
+export type CollectionCaptionRecall = {
+  recall_at_1: number
+  recall_at_5: number
+  recall_at_10: number
+  /** Images in the collection carrying a measured rank; not its size. */
+  images: number
+}
+
 /** Corpus-level counts (`DatasetStatsResponse`). */
 export type DatasetStats = {
   total_images: number
-  /** Row count per split; only splits present in the index are listed. */
+  /**
+   * Row count per split; only splits present in the index are listed.
+   * Unaffected by collection moves — this is the dataset's own partition.
+   */
   images_by_split: Record<string, number>
+  /** Row count per effective collection, keyed by collection id. Follows moves. */
+  images_by_collection: Record<string, number>
   /**
    * Whether `GET /projection` will succeed. Lets the shell hide the map tab
    * instead of discovering the absence through a failed request.
@@ -78,9 +111,20 @@ export type DatasetStats = {
   /** Whether the data-quality artefact exists; gates the quality filters. */
   analysis_available: boolean
   near_duplicate_images: number | null
-  /** Near-duplicate pairs spanning two splits — the evaluation-leakage count. */
+  /**
+   * Near-duplicate pairs spanning two **splits** — the evaluation-leakage count
+   * against the dataset's own partition. Never moves; that is the point of it.
+   */
   cross_split_duplicate_pairs: number | null
+  /**
+   * The same pairs counted against the user's **collections**. Falls as leaking
+   * images are quarantined together, while the figure above holds — which is
+   * how the effect of a re-partition becomes visible rather than assumed.
+   */
+  cross_collection_duplicate_pairs: number | null
   caption_retrieval: CaptionRetrieval | null
+  /** Per-collection caption recall, keyed by collection id. */
+  caption_recall_by_collection: Record<string, CollectionCaptionRecall> | null
 }
 
 /** One ranked hit (`SearchResultResponse`). */
@@ -131,4 +175,50 @@ export type SearchResponse = {
   query: string
   count: number
   results: SearchResult[]
+}
+
+/** Where a collection came from (`CollectionKind`). */
+export type CollectionKind = 'builtin' | 'user'
+
+/** How an image came to be in the collection it is in (`CollectionOrigin`). */
+export type CollectionOrigin = 'manual' | 'filter' | 'import'
+
+/**
+ * Where a collection's most recent members came from (`CollectionProvenanceResponse`).
+ *
+ * The last batch, not a full history. `detail` carries the filter that matched
+ * them, as compact JSON, when `origin` is `filter` — which is what makes the
+ * partition reproducible rather than merely present.
+ */
+export type CollectionProvenance = {
+  origin: CollectionOrigin
+  detail: string | null
+  /** ISO-8601 UTC. */
+  moved_at: string
+}
+
+/**
+ * One partition of the corpus as the researcher sees it (`CollectionResponse`).
+ *
+ * `split` is the dataset's immutable partition; a collection is the editable
+ * overlay on top of it. The three built-ins mirror the splits actually present
+ * in the index and cannot be renamed or deleted.
+ */
+export type Collection = {
+  /** A split name for built-ins, a uuid4 hex string for user collections. */
+  id: string
+  name: string
+  kind: CollectionKind
+  /** Images currently in this collection, overrides applied. */
+  size: number
+  /** How its most recent members got here; `null` if nothing ever was. */
+  provenance: CollectionProvenance | null
+}
+
+/** What a move actually did (`CollectionMoveResponse`). */
+export type CollectionMove = {
+  moved: number
+  unchanged: number
+  /** Requested ids that are not in the index. Reported, not stored. */
+  unknown: string[]
 }

@@ -41,16 +41,21 @@ function saveBlob(blob: Blob, fileName: string): void {
  * The scope is spelled out rather than timestamped: "selection", "search",
  * "train", "filtered" tells the user what they downloaded, where
  * `flickr8k-export-3.csv` would not.
+ *
+ * The collection branch replaced an equivalent one on `filter.splits`. The UI
+ * no longer sets `splits` — the built-in collections are the splits — so that
+ * branch had become unreachable, and unreachable code that looks live is worse
+ * than none.
  */
-function exportFileName(scope: ExportScope, format: ExportFormat): string {
+function exportFileName(scope: ExportScope, extension: string): string {
   const parts = ['flickr8k']
   if (scope.ids !== undefined && scope.ids.length > 0) parts.push(`selection-${scope.ids.length}`)
   else if (scope.query !== undefined && scope.query.length > 0) parts.push('search')
   else if (scope.similarToImageId !== undefined) parts.push(`similar-${scope.similarToImageId}`)
-  else if (scope.filter.splits.length > 0) parts.push(scope.filter.splits.join('-'))
+  else if (scope.filter.collections.length > 0) parts.push(scope.filter.collections.join('-'))
   else if (scope.filter.captionContains.length > 0) parts.push('filtered')
   else parts.push('corpus')
-  return `${parts.join('-')}.${format}`
+  return `${parts.join('-')}.${extension}`
 }
 
 /**

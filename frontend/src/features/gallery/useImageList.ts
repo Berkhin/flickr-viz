@@ -38,3 +38,23 @@ export function useImageList(
       lastPage.has_more ? lastPage.offset + lastPage.items.length : undefined,
   })
 }
+
+/**
+ * How many images the active filter matches.
+ *
+ * Deliberately read out of {@link useImageList}'s own cache entry rather than
+ * asked for separately. The bulk move acts on "everything matching the filter",
+ * and a control that promises a number the grid disagrees with is worse than
+ * one that promises nothing. Same key, same entry, one number.
+ *
+ * On the map tab the grid is not mounted, so this does issue the first page
+ * request on its own. That is one 50-row page over loopback, and it is what
+ * buys the guarantee; a dedicated count endpoint would be a second number to
+ * keep in agreement.
+ *
+ * @returns The matching total, or `undefined` until the first page lands.
+ */
+export function useFilteredTotal(filter: ImageFilter): number | undefined {
+  const { data } = useImageList(filter)
+  return data?.pages[0]?.total
+}

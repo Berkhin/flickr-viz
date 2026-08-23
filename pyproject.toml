@@ -4,7 +4,19 @@
 [tool.ruff]
 line-length = 100
 target-version = "py312"
-src = ["backend", "scripts"]
+# The repository root is listed so `scripts.export_split` — how the one test
+# module that covers an offline script imports it — sorts as first-party.
+src = ["backend", "scripts", "."]
+# tmp/ holds git-ignored scratch benchmarks and one-off probes, not deliverable
+# code. `ruff check .` already skips it via respect-gitignore, but the editor's
+# language server lints whatever file is open regardless — so without an
+# explicit exclusion the editor reports 325 errors the command line does not.
+extend-exclude = ["tmp"]
+# Ruff lints paths passed to it *explicitly* even when they are excluded, and an
+# editor's language server passes the open file explicitly. Without this the
+# exclusion above would hold for `ruff check .` and do nothing in the editor,
+# which is the disagreement these settings exist to prevent.
+force-exclude = true
 
 [tool.ruff.lint]
 select = [
@@ -39,7 +51,12 @@ warn_unreachable = true
 files = ["backend", "scripts"]
 # The backend is imported as the top-level `app` package (uvicorn app.main:app
 # --app-dir backend); this is what lets mypy resolve those imports too.
-mypy_path = ["backend"]
+mypy_path = ["backend", "."]
+# Two package roots, so `scripts/export_split.py` is the same module to mypy
+# whether it is checked directly or imported by its test. Without this it is
+# found twice — once as `export_split`, once as `scripts.export_split` — and
+# mypy refuses to check anything.
+explicit_package_bases = true
 
 # lancedb, datasets, pyarrow and scikit-learn ship no py.typed marker.
 # sentence-transformers, transformers, numpy and Pillow do, so they stay fully
@@ -51,6 +68,10 @@ module = ["lancedb.*", "datasets.*", "pyarrow.*", "sklearn.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
-# Same import root as uvicorn's --app-dir: tests import `app.*`, not `backend.app.*`.
-pythonpath = ["backend"]
+# `backend` is the same import root uvicorn's --app-dir gives: tests import
+# `app.*`, not `backend.app.*`. The repository root is added so the one test
+# module that covers an offline script can `import scripts.export_split` —
+# `scripts/` has no `__init__.py` and does not need one, since PEP 420 makes it
+# a namespace package from the root alone.
+pythonpath = ["backend", "."]
 testpaths = ["backend/tests"]

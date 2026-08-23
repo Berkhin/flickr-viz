@@ -44,9 +44,12 @@ and no network access after the one-time ingestion step.
 | **Embedding map** | Interactive 2-D projection (PCA or t-SNE) of all 8 000 CLIP vectors — pan, zoom, hover for a preview, click to inspect, shift-drag to select a region |
 | **Search by example** | Any image becomes the query. Costs **no inference**: its embedding is already in the index |
 | **Data-quality findings** | Near-duplicates, near-duplicates that straddle a split boundary, and images their own captions fail to retrieve — each reachable as a filter, so it composes with everything else |
-| **Filtering** | By split and by literal caption text, applied to the grid, the ranking *and* the map — and applied **before** ranking, so "top 20 in `test`" means exactly that |
-| **Export** | The current view, a search ranking (with scores), or a region selected on the map → CSV or JSONL manifest |
-| **Corpus statistics** | Total image count and per-split (train/val/test) breakdown |
+| **Filtering** | By collection, by literal caption text and by data-quality finding, applied to the grid, the ranking *and* the map — and applied **before** ranking, so "top 20 in `test`" means exactly that |
+| **Collections** | Re-partition the corpus into your own named groups. Move a rectangle lassoed on the map, a multi-selection in the grid, one image from the inspector — or **everything matching the active filter**, in one action, which is the only practical way to quarantine a set like "the 200 weakest captions" that is scattered across the whole embedding cloud. `split` stays immutable ground truth and is shown beside the collection wherever they differ |
+| **Import** | Paste or upload a list of ids — a training run's 400 failure cases — straight into a collection, and be told which of them are not in this corpus |
+| **Provenance** | Each collection records how its most recent batch was made: by hand, by import, or by a filter — with the filter itself stored, so the partition can be re-derived rather than merely inspected |
+| **Export** | The current view, a search ranking (with scores), a grid selection, or a region on the map → CSV or JSONL manifest. `scripts/export_split.py` writes the whole partition as a `splits.json`/`.csv` a training script can read |
+| **Corpus statistics** | Total image count and per-split breakdown — with every quality figure reported **twice**, against the dataset's partition and against yours, so acting on a finding and measuring the effect are the same loop |
 
 The map is what makes the browsing features worth having: a filter or a query stops being
 a shorter list and becomes a *region*, so you can see where in the corpus your subset
@@ -262,22 +265,51 @@ Builds `data/projection.json`, the 2-D coordinates the map view reads. Skip it a
 everything else still works — the map tab simply does not appear.
 
 ```bash
-python scripts/project.py                 # PCA. ~0.7 s for 8 000 vectors
-python scripts/project.py --method tsne   # t-SNE. ~1-3 min on this CPU
+
+python scripts/project.py                 # PCA.   0.5 s of arithmetic, ~3 s including imports
+python scripts/project.py --method tsne   # t-SNE. ~18 s natively, ~45 s in the container
 ```
 
-**Which to use.** PCA is linear, deterministic, and reports how much variance its two axes
-actually capture — on Flickr8k that is **8.6% + 5.8% = 14.4%**, which is low, and the UI
-says so under the plot. Read it for broad structure, not for clusters. t-SNE separates
-groups far more legibly by preserving local neighbourhoods, at the cost of any global
-meaning: in a t-SNE plot neither the distance between clusters nor their size is
-interpretable.
+Which of the two to build is not obvious, and the measurements behind the answer are in
+[Two projections, and which one is honest](#two-projections-and-which-one-is-honest) below.
+Short version: PCA is the default because it can quantify its own distortion, t-SNE draws
+the more useful map, and the two are not interchangeable in the way the names suggest.
 
 Re-run with `--force` after any ingest that changed the corpus (`docker/setup.sh` does
 this automatically). Without `--force` the script keeps an existing file whose method and
-row count already match.
+row count already match — note that **`--perplexity` and `--seed` are not part of that
+check**, so changing either without `--force` silently keeps the old map.
 
-### 5. Start the backend
+**Switching between the two while the app runs**, which is what a demo needs:
+
+```bash
+docker/projection.sh tsne     # compute (once), swap, restart, verify
+docker/projection.sh pca      # swap back — ~17 s, straight from the cache
+```
+
+Each variant is kept as `data/projection.<method>.json`, so only the first switch pays the
+computation. The restart is unavoidable: the API reads the artefact once at startup and
+holds it in memory. The script asserts that the API really is serving the method you asked
+for before it reports success. Pass `--recompute` to bypass the cache, or `--rebuild` to
+rebuild the image first — the latter is almost never needed, because the projection is data
+mounted from `./data` rather than anything baked into the image.
+
+### 5. Get the partition back out (any time, seconds)
+
+Once you have moved images into collections, this writes the effective partition to a file a
+training script can read — image id → collection, with the ground-truth split kept beside it
+and the provenance of each collection in a header block.
+
+```bash
+python scripts/export_split.py                 # data/splits.json
+python scripts/export_split.py --format csv    # data/splits.csv, for pandas
+```
+
+Read-only with respect to both the index and `data/collections.db`, and idempotent: without
+`--force` it keeps an existing file that already describes the same partition. See
+[`docs/api.md`](./docs/api.md#getting-the-partition-out-scriptsexport_splitpy).
+
+### 6. Start the backend
 
 ```bash
 source backend/.venv/bin/activate          # if not already active
@@ -291,7 +323,7 @@ The process **refuses to start** if `data/images/` or the LanceDB table is missi
 error naming `scripts/ingest.py`. That is intentional: a server that serves empty pages is
 harder to diagnose than one that will not boot.
 
-### 6. Start the frontend
+### 7. Start the frontend
 
 In a second terminal:
 
@@ -322,17 +354,38 @@ default — **no configuration is required to run**.
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/api/dataset/stats` | Total image count and per-split breakdown |
+| `GET` | `/api/dataset/stats` | Corpus counts and quality figures, reported against **both** the dataset's partition and the user's |
 | `GET` | `/api/dataset?offset=&limit=` | Paginated image summaries (`limit` ≤ 200, default 50) |
 | `GET` | `/api/dataset/{id}` | One image with all reference captions; `404` if absent |
 | `POST` | `/api/search` | CLIP search by text **or** by example image; body carries exactly one of `query` / `image_id` |
 | `GET` | `/api/projection` | Every image's 2-D position, its split, and whether it matches the filter |
 | `POST` | `/api/export` | CSV or JSONL manifest of a selection, a ranking, or the filtered slice |
+| `GET` | `/api/collections` | Every collection with its current size, built-ins first |
+| `POST` | `/api/collections` | Create a collection; `409` on a duplicate name |
+| `PATCH` | `/api/collections/{id}` | Rename one; `403` for a built-in |
+| `DELETE` | `/api/collections/{id}` | Delete one; its images revert to their splits |
+| `POST` | `/api/collections/{id}/images` | Move images in, by explicit `ids` **or** by `filter`; reports `{moved, unchanged, unknown}`; `413` above 8 000 |
+| `DELETE` | `/api/collections/{id}/images/{image_id}` | Return one image to its split |
 | `GET` | `/images/{file_name}` | Original JPEGs, served by `StaticFiles` |
 
-Every listing endpoint accepts the same three filter parameters: `split` (repeatable),
-`caption_contains`, and `quality_flag` (`near-duplicate`, `cross-split-duplicate` or
-`weak-captions`).
+Every listing endpoint accepts the same four filter parameters: `split` (repeatable),
+`collection` (repeatable), `caption_contains`, and `quality_flag` (`near-duplicate`,
+`cross-split-duplicate` or `weak-captions`).
+
+A **collection** is the researcher's own partition, laid over the dataset's `split` rather
+than replacing it: every image's effective collection defaults to its split, and moving one
+writes an override in a small SQLite store the API owns at `data/collections.db`. The
+LanceDB index is never written to, which is what keeps the cross-split duplicate-leakage
+figures meaningful. The three built-in collections mirror the splits actually present in the
+index.
+
+The move endpoint takes **exactly one of** `ids` and `filter`, the way `POST /api/search`
+takes exactly one of `query` and `image_id`. The filter channel is the one that matters: the
+sets worth quarantining — `weak-captions`, `cross-split-duplicate`, a caption match — are
+defined by a predicate and scattered across the whole embedding cloud, so no rectangle drawn
+on the map can approximate them and nobody is clicking 200 times. Both channels share one
+8 000-image ceiling, because the cost of a move is the override rows it leaves behind rather
+than the bytes it arrived in.
 
 Contract details and the reasoning behind each decision: [`docs/api.md`](./docs/api.md).
 Frontend structure and decisions: [`docs/frontend.md`](./docs/frontend.md).
@@ -345,10 +398,11 @@ Frontend structure and decisions: [`docs/frontend.md`](./docs/frontend.md).
 # Backend (from the repo root, venv active)
 ruff check . && ruff format --check .
 mypy                     # strict mode; config in pyproject.toml
-pytest                   # 30 API contract tests; ~0.5 s, no dataset required
+pytest                   # 175 contract, filter and export tests; ~6 s, no dataset required
 
 # Frontend (from frontend/)
 npm run typecheck        # tsc -b
+npm run test             # Vitest (16 cases over the pure modules)
 npm run lint             # ESLint flat config
 npm run format:check     # Prettier
 npm run build            # tsc -b && vite build
@@ -409,22 +463,86 @@ a crafted id becomes a `422` and never reaches a filter expression or a filesyst
 the repository escapes quotes as a second layer. CORS enumerates its methods and headers
 rather than wildcarding, with credentials off.
 
+### Two projections, and which one is honest
+
+The map view can be built two ways, and the choice is more interesting than "fast one and
+pretty one". **Neither touches search.** Ranking runs on the full 512 dimensions, in
+LanceDB, at query time; these two only exist so that a 512-dimensional point can be drawn
+on a screen that has two.
+
+**They are not peers — one stands on the other.** PCA is reachable alone: `--method pca`
+projects 512 → 2 and those two numbers are the map. t-SNE is not: `_tsne()` first calls the
+same PCA to reduce 512 → 50 (which retains 64.4% of the variance, against 14.4% for two
+components), and scikit-learn's `init="pca"` then derives the starting layout from that
+before a thousand gradient steps move the points. Removing PCA would take t-SNE with it.
+
+**The 512 → 50 step is only worth doing for t-SNE.** PCA components are nested, so running
+PCA to 50 and then to 2 returns the first two components unchanged — measured on this
+corpus, the two paths agree to `corr = 1.0000000000`, `max|Δ| = 1.8e-07`, i.e. float32
+noise. For t-SNE the same step is not redundant but a denoise-and-speedup.
+
+**What each one preserves, measured on the real 8 000 vectors:**
+
+| | PCA | t-SNE |
+|---|---|---|
+| Neighbours kept (of each image's true top-10 in 512-d, how many land in its top-10 on the map) | **2.4%** | **32.1%** |
+| Pairwise-distance correlation with 512-d (Pearson / Spearman, 2 000-point sample) | +0.393 / +0.361 | **+0.470 / +0.445** |
+| Reports its own distortion | **yes** — 8.6% + 5.8% = 14.4% | no — the quantity does not exist |
+| Reproducible | bitwise, by construction | bitwise, via `init="pca"` |
+| Cost on this CPU | 0.5 s | 17.5 s |
+
+**Measuring it corrected three things this README used to claim.** t-SNE was described as
+costing "1–3 minutes" — it costs 18 seconds, because of the 50-dimensional pre-reduction.
+It was described as having no global meaning — that warning applies to `init="random"`;
+with the PCA initialisation actually in use, t-SNE tracks the original distances *better*
+than PCA does. And `--seed` was described as what makes a run reproducible — it is not:
+with `init="pca"` there is no randomness left for it to control, and seeds 0, 1 and 12345
+produce bitwise-identical output (switching to `init="random"` makes them differ by 18.16,
+which is how that was confirmed).
+
+**PCA nevertheless stays the default**, for one reason that survives the table: it is the
+only one of the two that can state how much of the corpus it is failing to show. A map that
+silently discards 510 dimensions and offers no error bar is a worse default than a blurry
+map with "14.4%" printed under it. Three smaller properties come with it — the projection
+is a fixed linear map, so a new vector could be placed without recomputing, whereas
+`sklearn`'s `TSNE` has no `.transform()` at all; PCA distances remain metric, while t-SNE
+expands sparse regions and compresses dense ones, so a distance correlation of 0.45 across
+the whole cloud still does not make any individual gap readable; and PCA needs no
+`scikit-learn`.
+
+**The honest reading is that they answer different questions** — t-SNE to *find* a group,
+PCA to reason about spread — and the 2.4% figure is the argument for building both rather
+than for trusting either alone. `docker/projection.sh` switches between them in about 17
+seconds so the difference can be looked at rather than argued about.
+
+*Caveat on the method:* pairwise-distance correlation is a crude proxy for
+"interpretability", and the neighbour metric uses a single `k = 10`. The 13× gap on
+neighbour retention is far too large to be an artefact of either choice; the distance
+correlations, at 0.39 against 0.47, are close enough that they should be read as "neither
+is good" rather than as a ranking.
+
 ---
 
 ## Scope and honest status
 
-**Automated:** 97 pytest cases in `backend/tests/test_api.py` cover the HTTP contract —
-stats, pagination windows and bounds, caption retrieval, `404`/`422` handling, search by
-text and by example, filtering including the quality flags, export in both formats, the
-projection endpoint with and without an artefact, payload validation, and the
-`normalize_embeddings` invariant that silently skews every ranking if it is ever dropped.
+**Automated:** 170 pytest cases in `backend/tests/` cover the HTTP contract — stats,
+pagination windows and bounds, caption retrieval, `404`/`422`/`413` handling, search by text
+and by example, filtering including the quality flags and collections, collection CRUD,
+moves by id *and* by filter, provenance and its schema migration, export in both formats,
+the projection endpoint with and without an artefact, payload validation,
+and the `normalize_embeddings` invariant that silently skews every ranking if it is ever
+dropped. `test_export_split.py` is the one module below the HTTP boundary, covering the
+offline partition export's join, its renderers and its idempotence check.
 They drive the real lifespan, wiring, services, repository mapping and serialization; only
 the LanceDB connection and the CLIP encoder are replaced by in-memory doubles, so the
-suite needs no dataset and finishes in about two seconds. `ruff check`,
-`ruff format --check`, `mypy --strict`, `npm run lint`, `npm run typecheck` and
-`npm run build` all pass.
+suite needs no dataset and finishes in about six seconds.
 
-Four invariants are worth calling out because they fail *silently* rather than loudly, and
+**Frontend:** 16 Vitest cases, over the two modules that are pure functions — the map's box
+query (`pointsInBox`) and the imported-id parser. `ruff check`, `ruff format --check`,
+`mypy --strict`, `npm run test`, `npm run lint`, `npm run typecheck` and `npm run build` all
+pass.
+
+Nine invariants are worth calling out because they fail *silently* rather than loudly, and
 each has a test whose only job is to catch that:
 
 - **Search pre-filters.** With a post-filter, asking for the top 20 inside one split would
@@ -435,6 +553,23 @@ each has a test whose only job is to catch that:
   dropping it would show the whole corpus under a heading claiming to list duplicates.
 - **Search by example runs no inference.** The test asserts the encoder is never called;
   if that ever regressed it would show up only as latency.
+- **The collection predicate stays parenthesised.** `AND` binds tighter than `OR`, so
+  losing the parentheses lets the collection group swallow the caption filter: on the real
+  corpus, 1 527 matching rows become 5 999. Wrong in the direction that looks like success.
+- **A move never changes `images_by_split`.** The dataset's partition is what the
+  cross-split leakage figures are computed from; if a re-partition moved it, those numbers
+  would quietly start describing something else.
+- **With no image moved, the emitted SQL is byte-identical to what it was before
+  collections existed.** That is what makes the feature additive, and it is asserted on the
+  predicate string rather than end to end.
+- **A rectangle on the map selects only what matches the active filter.** It used to select
+  by geometry alone: measured live with the Weak-captions filter on (200 of 8 000 matching),
+  one drag selected **5 379** points, and "Move to…" sat next to that count. Nothing about
+  it looked wrong.
+- **A store written before provenance existed still opens.** SQLite has no
+  `ADD COLUMN IF NOT EXISTS`, so the `IF NOT EXISTS` schema cannot add a column to a table
+  that is already there; the migration reads `PRAGMA table_info` instead, and a test builds
+  a store on the old schema to prove it.
 
 The in-memory LanceDB double **parses and evaluates** filter expressions rather than
 recording and ignoring them, and raises on any clause shape it does not model — otherwise
@@ -446,12 +581,18 @@ path-traversal rejection and CORS preflight, which sit in middleware the test cl
 bypasses), and the UI was driven in headless Chrome over the Chrome DevTools Protocol —
 grid, filters, the quality flags, the map's render, pan/zoom, hover preview, rectangle
 selection, search highlighting, the inspector's data-quality panel, search by example, and
-both export formats.
+both export formats. The collection overlay was exercised the same way against the real
+index — 200 images moved, the splits verified unmoved, the compound predicate confirmed as a
+working vector pre-filter, and the over-cap refusal confirmed to return `413` before any
+images were reassigned.
 
 **Deliberate design limits, stated because they are easy to misread:**
 
-- **The 2-D map shows 14.4% of the variance.** Two PCA components of a 512-d CLIP space
-  cannot show more. The figure is printed under the plot rather than buried here.
+- **The default 2-D map shows 14.4% of the variance.** Two PCA components of a 512-d CLIP
+  space cannot show more, and only 2.4% of each image's true nearest neighbours survive the
+  projection. The figure is printed under the plot rather than buried here, and
+  `docker/projection.sh tsne` swaps in the projection that keeps 32.1% of them instead —
+  see [Two projections, and which one is honest](#two-projections-and-which-one-is-honest).
 - **The text query is not plotted on the map.** Projecting the query's embedding onto axes
   fitted to *image* vectors would place it far outside the cloud — CLIP's modality gap puts
   the two in different regions — and invite a conclusion about retrieval that the picture
@@ -469,13 +610,42 @@ both export formats.
   threshold, not a checksum. The inspector puts the pair one click apart so the call stays
   with the reader.
 
+**Measured, and left as it is:**
+
+- **A full re-partition makes filtered queries ~20× slower.** Every override becomes a
+  literal in the id lists `filters.py` embeds in each filtered query. Measured on the live
+  index: `?collection=train&caption_contains=dog` takes **0.18 s** with 200 overrides and
+  **3.5 s** with all 8 000 — a predicate of roughly 200 KB. The 8 000-image move ceiling does
+  **not** bound this, and cannot: two moves of 4 000 reach the same state. Fixing it means
+  materialising an id set and paying a full scan, which `filters.py` invited someone to
+  measure before trading for. This is that measurement; the trade is not made here.
+- **Collection leakage does not fall to zero when you quarantine.** Moving all 32
+  cross-split-duplicate images into one collection takes it from 22 pairs to 8, not to 0,
+  because a quarantined image whose near-duplicate stayed behind now straddles the new
+  boundary. That is the honest reading of the partition, not a bug in the counter.
+
 **Not built, and knowingly so:**
 
-- **No test coverage below the API boundary or in the browser.** The repository is exercised
-  only through an in-memory double, so nothing automated asserts that our assumptions about
-  LanceDB's real query builder still hold; there is no frontend test suite (no Vitest, no
-  e2e) at all. The pure viewport maths in `scatter-viewport.ts` was extracted to be unit
-  -testable and still has no unit tests. Those are the next gaps I would close.
+- **A collection is a partition, not a tag.** `image_collection.image_id` is a PRIMARY KEY,
+  so an image sits in exactly one collection. Right for train/val/test/holdout; wrong for
+  `duplicate`, `weak-caption`, `mislabelled`, which overlap — and moving an image into
+  "quarantine" currently removes it from "train", which is correct for one meaning and
+  destructive for the other. A second many-to-many store alongside the partition overlay is
+  proposed but not built.
+- **No re-split generator.** The operation a data engineer actually performs is "produce a
+  new 80/10/10, seed 42, stratified by X, excluding tag:duplicate" — one recorded,
+  re-runnable action. Everything here is the substrate for it; it is not built.
+- **The map still colours by ground-truth split only.** After re-partitioning, the tool's
+  best view cannot show the partition you just built — you get binary dim/bright `matches`
+  for one filter at a time. The palette is a fixed three-colour scheme and N arbitrary user
+  collections is a real design problem, not a colour-count bump.
+- **Limited test coverage below the API boundary and none in the browser.** The repository is
+  exercised only through an in-memory double, so nothing automated asserts that our
+  assumptions about LanceDB's real query builder still hold. The frontend suite covers the
+  two pure modules and nothing else — no component tests, no e2e — so the wiring is verified
+  by a scripted-but-manual pass.
+- **Provenance is the last batch, not a history.** A collection built from several moves
+  reports the most recent one. Per-image audit trail is a different feature.
 - **Caption-level statistics** — length distributions, vocabulary, token frequencies — are
   not implemented. Statistics today are corpus counts, retrieval recall and the
   duplicate findings.

@@ -26,6 +26,7 @@ from sentence_transformers import SentenceTransformer
 from app.core.config import Settings, get_settings
 from app.exceptions import DatasetUnavailableError
 from app.repositories.analysis_repository import AnalysisRepository
+from app.repositories.collection_repository import CollectionRepository
 from app.repositories.image_repository import ImageRepository
 from app.repositories.projection_repository import ProjectionRepository
 
@@ -54,6 +55,10 @@ class AppResources:
             "computed and empty" stay distinguishable.
         analysis_repository: Data-quality measurements, or ``None`` on the same
             terms.
+        collection_repository: The user's partition overlay. **Not** optional,
+            unlike the two above: it is a store this process owns and creates on
+            first open rather than an artefact an offline script may or may not
+            have produced.
     """
 
     settings: Settings
@@ -61,6 +66,7 @@ class AppResources:
     image_repository: ImageRepository
     projection_repository: ProjectionRepository | None
     analysis_repository: AnalysisRepository | None
+    collection_repository: CollectionRepository
 
 
 def _verify_data_layout(settings: Settings) -> None:
@@ -117,6 +123,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     projection = ProjectionRepository.load(settings.projection_path)
     analysis = AnalysisRepository.load(settings.analysis_path)
 
+    # Seeded from the splits actually in the index, so a --limit'ed ingestion
+    # never offers a collection that can only ever be empty.
+    collections = CollectionRepository.open(
+        settings.collections_path, repository.count_by_split().keys()
+    )
+
     # setattr rather than `app.state.resources = ...` so the attribute name
     # lives in one constant shared with the dependency that reads it back.
     setattr(
@@ -128,6 +140,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             image_repository=repository,
             projection_repository=projection,
             analysis_repository=analysis,
+            collection_repository=collections,
         ),
     )
     LOGGER.info("Startup complete — serving images from %s", settings.images_dir)

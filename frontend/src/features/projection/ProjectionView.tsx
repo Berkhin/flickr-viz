@@ -5,9 +5,10 @@ import { Map as MapIcon, X } from 'lucide-react'
 import { EmptyState, ErrorNotice } from '@/components/StatusPanel'
 import { Button } from '@/components/ui/button'
 import { Skeleton } from '@/components/ui/skeleton'
+import { MoveToCollectionMenu } from '@/features/collections/MoveToCollectionMenu'
 import { ExportButton } from '@/features/export/ExportButton'
 import type { ImageFilter } from '@/features/filters/image-filter'
-import type { GalleryItem } from '@/features/gallery/gallery-item'
+import { placeholderGalleryItem, type GalleryItem } from '@/features/gallery/gallery-item'
 import { HoverCard } from '@/features/projection/HoverCard'
 import { useImageSearch } from '@/features/search/useImageSearch'
 import { ScatterCanvas } from '@/features/projection/ScatterCanvas'
@@ -133,8 +134,17 @@ export function ProjectionView({ filter, target, onSelect }: ProjectionViewProps
         <div className="flex items-center gap-2">
           {selected.size > 0 && (
             <>
+              {/*
+                Scoped, not bare. A rectangle only ever picks up points matching
+                the active filter, so "98 selected" beside a dimmed cloud of
+                8 000 would invite the reading that the other 5 281 points under
+                the rectangle went somewhere. Naming the denominator says which
+                population the count is out of.
+              */}
               <span className="text-xs text-muted-foreground">
                 {selected.size.toLocaleString()} selected
+                {data.match_count < data.count &&
+                  ` of the ${data.match_count.toLocaleString()} matching the filter`}
               </span>
               <Button
                 type="button"
@@ -145,6 +155,19 @@ export function ProjectionView({ filter, target, onSelect }: ProjectionViewProps
                 <X aria-hidden="true" />
                 Clear
               </Button>
+              {/*
+                The primary bulk-move surface, and nearly free: the map already
+                owns a box selection and already derives `selectedIds` for the
+                export button beside it. Re-partitioning a corpus one image at a
+                time through the inspector is not a workflow anyone would use;
+                lassoing a cluster on the embedding map and moving it is the
+                point of having a map at all.
+              */}
+              <MoveToCollectionMenu
+                source={{ kind: 'ids', ids: selectedIds }}
+                count={selectedIds.length}
+                onMoved={() => setSelected(new Set())}
+              />
               <ExportButton scope={{ filter, ids: selectedIds }} />
             </>
           )}
@@ -163,14 +186,13 @@ export function ProjectionView({ filter, target, onSelect }: ProjectionViewProps
             setHover(point === null || at === null ? null : { point, at })
           }
           onActivate={(point) =>
-            onSelect({
-              id: point.id,
-              // The map payload carries no URL; the inspector fetches the record
-              // by id, and these two fields only seed what it shows immediately.
-              imageUrl: '',
-              alt: `Flickr8k image ${point.id}`,
-              split: point.split,
-            })
+            // The map payload carries no URL and no collection (see
+            // ProjectionPoint in the backend's domain model); the inspector
+            // fetches the record by id and overwrites all of this. The split is
+            // the one truthful thing the point carries, so it is the seed.
+            onSelect(
+              placeholderGalleryItem(point.id, { split: point.split, collection: point.split }),
+            )
           }
         />
 

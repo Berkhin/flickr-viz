@@ -3,6 +3,7 @@ import type { JSX } from 'react'
 import { SearchX } from 'lucide-react'
 
 import { EmptyState, ErrorNotice } from '@/components/StatusPanel'
+import { useCollectionLabel } from '@/features/collections/useCollectionLabel'
 import { isFilterActive, type ImageFilter } from '@/features/filters/image-filter'
 import { ImageGrid, ImageGridSkeleton } from '@/features/gallery/ImageGrid'
 import { galleryItemFromSearchResult, type GalleryItem } from '@/features/gallery/gallery-item'
@@ -22,6 +23,7 @@ export function SearchResultsView({
   onSelect,
 }: SearchResultsViewProps): JSX.Element {
   const { data, error, status } = useImageSearch(target, filter)
+  const collectionLabel = useCollectionLabel()
 
   if (status === 'pending') return <ImageGridSkeleton count={10} />
   if (status === 'error') return <ErrorNotice title="Search failed" error={error} />
@@ -46,7 +48,7 @@ export function SearchResultsView({
     )
   }
 
-  const items = data.results.map(galleryItemFromSearchResult)
+  const items = data.results.map((result) => galleryItemFromSearchResult(result, collectionLabel))
 
   return (
     <div className="space-y-6">
@@ -67,7 +69,7 @@ export function SearchResultsView({
         </p>
       </div>
 
-      <ImageGrid items={items} onSelect={onSelect} />
+      <ImageGrid items={items} onSelect={onSelect} filter={filter} />
     </div>
   )
 }

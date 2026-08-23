@@ -180,7 +180,10 @@ export function ScatterCanvas({
     event.currentTarget.releasePointerCapture(event.pointerId)
 
     if (drag.kind === 'select') {
-      onSelectionChange(pointsInBox(positions, drag.box, viewport, size))
+      // `matches` travels with the geometry: a rectangle drawn while a filter is
+      // active must pick up only what the user can see inside it, because this
+      // selection feeds a bulk collection move.
+      onSelectionChange(pointsInBox(positions, matches, drag.box, viewport, size))
     } else if (drag.kind === 'pan' && drag.travelled < CLICK_SLOP_PX) {
       // A press that never moved is a click: open the image under it.
       const index = findNearestPoint(positions, at, viewport, size)
