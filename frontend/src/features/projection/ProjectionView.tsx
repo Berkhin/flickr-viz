@@ -134,8 +134,17 @@ export function ProjectionView({ filter, target, onSelect }: ProjectionViewProps
         <div className="flex items-center gap-2">
           {selected.size > 0 && (
             <>
+              {/*
+                Scoped, not bare. A rectangle only ever picks up points matching
+                the active filter, so "98 selected" beside a dimmed cloud of
+                8 000 would invite the reading that the other 5 281 points under
+                the rectangle went somewhere. Naming the denominator says which
+                population the count is out of.
+              */}
               <span className="text-xs text-muted-foreground">
                 {selected.size.toLocaleString()} selected
+                {data.match_count < data.count &&
+                  ` of the ${data.match_count.toLocaleString()} matching the filter`}
               </span>
               <Button
                 type="button"
